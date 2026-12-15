@@ -1,0 +1,490 @@
+---
+title: "06_factor_survival_dotplot"
+author: "Sareh Amerifar"
+date: "2026-04-17"
+output: html_document
+---
+
+```{r, results='hide'}
+setwd("~/testMOGI/")
+library(data.table)
+library(MOFA2)
+library(ggplot2)
+library(pcaMethods)
+library(GSEABase)
+library(devtools)
+library(forcats)
+source("~/mogi-analysis/scripts/src/query_data.R")
+
+```
+
+
+## Loading results
+```{r}
+data_t=query(map_idPath = "~/testMOGI/mapId.RData")
+
+resMogi=readRDS("~/testMOGI/resultsMogi/Final_resMOGI.rds")
+MOFAobject=resMogi$sorted_rescored_MOFAobject
+submat=resMogi$top_rescored_latentFactor
+submat_df=data.frame("patient_id"=rownames(submat),submat)
+
+
+```
+
+
+## quatile clustering on each factor and saving clusters into a list
+```{r}
+clusters_list=list()
+newFact=colnames(submat)
+#newFact=gsub("P53","Part. P53",newFact)
+newFact=gsub("hidden01","Uninformed",newFact)
+colnames(submat_df)[-1]=newFact
+for (i in 1:(ncol(submat))) {
+  fact_score <- submat[, i]
+  
+  # clustering by factor score
+  q30 <- quantile(fact_score, 1/3, na.rm = TRUE)
+  q70 <- quantile(fact_score, 2/3, na.rm = TRUE)
+  clust_fact <- cut(fact_score,
+                    breaks = c(-Inf, q30, q70, Inf),
+                    labels = c(1,3,2),
+                    include.lowest = TRUE)
+  names(clust_fact)=rownames(submat)
+  clusters_list[[newFact[i]]]=clust_fact
+  
+}
+
+```
+
+
+## applying survival analysis
+```{r, results='hide'}
+source("~/mogi-analysis/scripts/src/Kaplan_Meier_quantile.R")
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+
+res_all=lapply(names(clusters_list), function(name){
+  morphology=data_t$morphology
+  cluster=clusters_list[[name]]
+  cluster_df=data.frame("patient_id"=names(clusters_list[[name]]),Cluster=cluster)
+  morphology_cluster=merge(morphology,cluster_df,by="patient_id")
+  res=KM_quantile(morphology_Cluster = morphology_cluster,metaData2 = data_t$metaData2)
+  return(res)
+})
+
+morphology=data_t$morphology
+metadata1=data_t$metaData1
+identical(rownames(submat),morphology$patient_id)
+LUAD=morphology %>%
+  filter(cohort_id=="LUAD")
+# LUADmetaData1=metadata1 %>%
+#   filter(cohort_id=="LUAD")
+LUADclusters=lapply(clusters_list, function(cluster){
+  cluster[LUAD$patient_id]
+})
+
+res_LUAD=lapply(names(LUADclusters), function(name){
+  cluster=LUADclusters[[name]]
+  cluster_df=data.frame("patient_id"=names(LUADclusters[[name]]),Cluster=cluster)
+  morphology_cluster=merge(LUAD,cluster_df,by="patient_id")
+  res=KM_quantile(morphology_Cluster = morphology_cluster,metaData2 = data_t$metaData2)
+  return(res)
+  
+})
+###########################
+################# filtering for LUSC patients for Kaplan-Meier
+
+LUSC=morphology %>%
+  filter(cohort_id=="LUSC")
+# LUSCmetaData1=metadata1 %>%
+#   filter(cohort_id=="LUSC")
+LUSCclusters=lapply(clusters_list, function(cluster){
+  cluster[LUSC$patient_id]
+})
+
+res_LUSC=lapply(names(LUSCclusters), function(name){
+  cluster=LUSCclusters[[name]]
+  cluster_df=data.frame("patient_id"=names(LUSCclusters[[name]]),Cluster=cluster)
+  morphology_cluster=merge(LUSC,cluster_df,by="patient_id")
+  res=KM_quantile(morphology_Cluster = morphology_cluster,metaData2 = data_t$metaData2)
+  return(res)
+  
+})
+########################
+################# filtering for SCLC  patients for Kaplan-Meier
+
+SCLC=morphology %>%
+  filter(cohort_id=="SCLC")
+# SCLCmetaData1=metadata1 %>%
+#   filter(cohort_id=="SCLC")
+SCLCclusters=lapply(clusters_list, function(cluster){
+  cluster[SCLC$patient_id]
+})
+
+res_SCLC=lapply(names(SCLCclusters), function(name){
+  # print(name)
+  # cluster=SCLCclusters[[name]]
+  # res=KM_quantile(morphology = SCLC,clust = cluster,metaData1 = SCLCmetaData1)
+  # return(res)
+  print(name)
+  
+  cluster = SCLCclusters[[name]]
+  
+  # remove NA
+  cluster = cluster[!is.na(cluster)]
+  
+  # check number of groups
+  if (length(unique(cluster)) < 2) {
+    message(paste("Skipping", name, "- only one group"))
+    return(NULL)
+  }
+  
+  cluster_df=data.frame("patient_id"=names(SCLCclusters[[name]]),Cluster=cluster)
+  morphology_cluster=merge(SCLC,cluster_df,by="patient_id")
+  
+  res = KM_quantile(
+    morphology_Cluster =  morphology_cluster,
+    metaData2 = data_t$metaData2 
+  )
+  
+  return(res)
+  
+})
+
+
+## pval and adj.pval general comparing 3 clusters survival if their survival is significantly different or not
+pval_golbal_all=unlist(lapply(res_all,function(res){return(res[["pval"]])}))
+qval_golbal_all <- p.adjust(pval_golbal_all, method = "BH")
+pval_golbal_LUAD=unlist(lapply(res_LUAD,function(res){return(res[["pval"]])}))
+qval_golbal_LUAD <- p.adjust(pval_golbal_LUAD, method = "BH")
+pval_golbal_LUSC=unlist(lapply(res_LUSC,function(res){return(res[["pval"]])}))
+qval_golbal_LUSC <- p.adjust(pval_golbal_LUSC, method = "BH")
+# pval_golbal_SCLC=unlist(lapply(res_SCLC,function(res){return(res[["pval"]])}))
+# qval_golbal_SCLC <- p.adjust(pval_golbal_SCLC, method = "BH")
+pval_golbal_SCLC = sapply(res_SCLC, function(res){
+  if (is.null(res)) return(NA)
+  return(res[["pval"]])
+})
+qval_golbal_SCLC <- p.adjust(pval_golbal_SCLC, method = "BH")
+
+## pval and adj.pval comparing  low versus high clusters
+pval_l_h_all=unlist(lapply(res_all,function(res){return(res[["pairwise_pvals"]]$low_vs_high)}))
+qval_l_h_all <- p.adjust(pval_l_h_all, method = "BH")
+pval_l_h_LUAD=unlist(lapply(res_LUAD,function(res){return(res[["pairwise_pvals"]]$low_vs_high)}))
+qval_l_h_LUAD <- p.adjust(pval_l_h_LUAD, method = "BH")
+pval_l_h_LUSC=unlist(lapply(res_LUSC,function(res){return(res[["pairwise_pvals"]]$low_vs_high)}))
+qval_l_h_LUSC <- p.adjust(pval_l_h_LUSC, method = "BH")
+# pval_l_h_SCLC=unlist(lapply(res_SCLC,function(res){return(res[["pairwise_pvals"]]$low_vs_high)}))
+pval_l_h_SCLC = sapply(res_SCLC, function(res){
+  if (is.null(res)) return(NA)
+  return(res[["pval"]])
+})
+
+qval_l_h_SCLC <- p.adjust(pval_l_h_SCLC, method = "BH")
+
+
+
+```
+
+
+
+
+
+## plotting dotplot which shows if survival is different between low and high for each cluster
+```{r}
+
+############Dotplot pval high-low#############
+dataframeqval_l_h=data.frame(all=qval_l_h_all,LUAD=qval_l_h_LUAD,LUSC=qval_l_h_LUSC,SCLC=qval_l_h_SCLC)
+rownames(dataframeqval_l_h)=names(clusters_list)
+dataframeqval_l_h$factor=names(clusters_list)
+library(tidyr)
+long_df <- pivot_longer(dataframeqval_l_h, cols = -factor, names_to = "subtype", values_to = "q_value")
+which(long_df$q_value==0)
+long_df$q_value[long_df$q_value == 0] <- 1e-20
+
+# Then compute -log10
+long_df$log_qval <- -log10(long_df$q_value)
+
+library(ggplot2)
+
+
+# Create a column for color based on p-value threshold
+long_df$color_group <- ifelse(long_df$q_value < 0.05, "padj < 0.05", "ns")
+#long_df$factor=gsub("P53","Part. P53",long_df$factor)
+long_df$factor <- factor(long_df$factor, levels = newFact)
+# Plot
+ggplot(long_df, aes(x = subtype, y = factor, 
+                    size = log_qval, 
+                    color = color_group)) +
+  geom_point() +
+  scale_y_discrete(limits = newFact) +
+  scale_size_continuous(name = "-log10(padj)") +
+  scale_color_manual(values = c("padj < 0.05" = "#C2007A", "ns" = "grey50"),
+                     name = "Significance") +
+  theme_minimal() +
+  labs(title = "Dot Plot of -log10(padj low vs high)",
+       x = "Subtype", y = "Factor") +
+  theme(
+    axis.text.x = element_text(size = 12),   # x-axis tick labels
+    axis.text.y = element_text(size = 12),   # y-axis tick labels
+    axis.title.x = element_text(size = 14),  # x-axis title
+    axis.title.y = element_text(size = 14),  # y-axis title
+    plot.title = element_text(size = 16),     # plot title
+    legend.title = element_text(size = 12),
+    legend.text = element_text(size = 12)
+  )
+
+
+
+```
+
+
+
+## Cox regression analysis 
+```{r}
+#################
+#################cox regression#############
+
+
+source("~/mogi-analysis/scripts/src/cox_reg_cluster.R")
+
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+
+
+res_cox_list=lapply(names(clusters_list), function(name){
+  cluster=clusters_list[[name]]
+  metadata_filt=data_t$morphology
+  metadata_filt$Cluster=cluster
+  metadata_filt= metadata_filt %>%
+    filter(Cluster %in% c(1,2))
+  res=cox_reg_Cluster(metaData2 = data_t$metaData2,morphology = metadata_filt,min_group_size = 15)
+  return(res)
+})
+names(res_cox_list)=names(clusters_list)
+
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+list_cox_tidy=lapply(res_cox_list, function(res){
+# ── Tidy the Cox results ─────────────────────────────────────────────────────
+  cox_tidy <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(!is.na(estimate)) %>%
+    rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+    mutate(
+      sig = case_when(p.value < 0.001 ~ "***",
+                      p.value < 0.01  ~ "**",
+                      p.value < 0.05  ~ "*",
+                      TRUE            ~ "ns"),
+      # Strip variable prefixes for readability
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+    )
+  return(cox_tidy)
+})
+names(list_cox_tidy)=names(clusters_list)
+plot_list=lapply(names(list_cox_tidy), function(n_cox_tidy){
+  cox_tidy=list_cox_tidy[[n_cox_tidy]]
+  plot<-ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = p.value < 0.05), size = 3) +
+  geom_text(aes(label = label), vjust = -0.7, size = 3) +
+  scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+  scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                     labels = c("ns", "p < 0.05"), name = "") +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+        panel.border = element_blank(),
+        axis.line    = element_line(linewidth = 0.4)) +
+  labs(title = paste0("Hazard Ratios with 95% CI for factor ",n_cox_tidy),
+       x = "Hazard Ratio (log scale)", y = "")
+  return(plot)
+})
+plot_list[[1]]
+# Combine all plots in one frame
+#library(patchwork)
+#wrap_plots(plot_list[1:25], ncol = 5)
+
+# wrap_plots(plot_list[1:5], ncol = 5)
+# wrap_plots(plot_list[6:10], ncol = 5)
+# wrap_plots(plot_list[11:15], ncol = 5)
+# wrap_plots(plot_list[16:20], ncol = 5)
+# wrap_plots(plot_list[21:25], ncol = 5)
+
+```
+
+```{r}
+combined_df <- bind_rows(
+  lapply(names(list_cox_tidy), function(n) {
+    list_cox_tidy[[n]] %>% mutate(factor = n)
+  })
+) %>%
+  group_by(term) %>%
+  mutate(
+    padj = ifelse(
+      term == " Cluster (ref=low-score): high-score",          # exact match
+      p.adjust(p.value, method = "BH"),
+      p.value
+    )
+  ) %>%
+  ungroup() %>%
+  mutate(
+    sig = case_when(
+      padj < 0.001 ~ "***",
+      padj < 0.01  ~ "**",
+      padj < 0.05  ~ "*",
+      TRUE         ~ "ns"
+    ),
+    ptype = ifelse(term == " Cluster (ref=low-score): high-score", "padj (BH)", "p-value")
+  )
+combined_df <- combined_df %>%
+  mutate(
+    color_group = case_when(
+      term == "Cluster (ref=low-score): high-score" & padj < 0.05  ~ "padj < 0.05",
+      term == "Cluster (ref=low-score): high-score" & padj >= 0.05 ~ "ns",
+      term != "Cluster (ref=low-score): high-score" & p.value < 0.05  ~ "p < 0.05",
+      TRUE ~ "ns"
+    )
+  )
+combined_df$factor<- factor(combined_df$factor, levels = newFact)
+combined_df$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", combined_df$term)
+
+term_order <- c(
+  "Cluster (ref=low-score): high-score",
+  "Age",
+  "Sex (ref=Female): Male",                               # adjust to your exact level
+  "Subtype (ref=LUAD): LUSC",
+  "Subtype (ref=LUAD): SCLC",
+  "Tissue (ref=Primary): Lymph",
+  "Tissue (ref=Primary): Other",
+  "Stage (ref=Stage 4): Stage 1",
+  "Stage (ref=Stage 4): Stage 2",
+  "Stage (ref=Stage 4): Stage 3"
+)
+
+combined_df$term <- factor(combined_df$term, levels = term_order)
+
+```
+
+# Single forest plot
+```{r}
+ggplot(combined_df, aes(x = HR, y = reorder(term, HR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = padj < 0.05), size = 2) +
+  scale_x_log10() +
+  scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                     labels = c("ns", "padj < 0.05"), name = "") +
+  facet_wrap(~ factor, ncol = 5, scales = "free_x") +
+  theme_bw() +
+  theme(
+    panel.grid    = element_blank(),
+    axis.text.y   = element_text(size = 7),
+    axis.text.x   = element_text(size = 7),
+    strip.text    = element_text(size = 8, face = "bold"),  # facet label
+    legend.position = "bottom"
+  ) +
+  labs(
+  x = "Hazard Ratio (log scale)", y = "Factor",
+  caption = paste(
+    "Reference levels — Subtype: LUAD | Sample source: Primary Tissue",
+    "| Stage: Stage 1 | Sex: Female",
+    "\nCluster: high-score uses BH-adjusted p-value; other covariates use raw p-value"
+  )
+)
+```
+```{r}
+ggplot(combined_df, aes(x = HR, y = term)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = color_group), size = 2) +
+  scale_x_log10() +
+  scale_color_manual(
+    values = c("padj < 0.05" = "#C2007A", 
+               "p < 0.05"    = "#FF8C00", 
+               "ns"          = "grey50"),
+    name = ""
+  ) +
+  facet_wrap(~ factor, ncol = 5, scales = "free_x") +
+  theme_bw() +
+ theme(
+    axis.text.y     = element_text(size = 12),
+    strip.text      = element_text(size = 13, face = "bold"),
+    legend.position = "bottom",
+    legend.text     = element_text(size = 11),  # legend font size
+    legend.key.size = unit(1.2, "cm"),           # legend dot/key size
+    plot.caption    = element_text(size = 9, hjust = 0)  # caption size, left-aligned
+  ) +
+  labs(
+  x = "Hazard Ratio (log scale)", y = "Factor",
+  caption = paste(
+    "Reference levels — Subtype: LUAD | Sample source: Primary Tissue",
+    "| Stage: Stage 1 | Sex: Female",
+    "\nCluster: high-score uses BH-adjusted p-value; other covariates use raw p-value"
+  )
+)
+```
+```{r}
+term_order <- c(
+  "Cluster (ref=low-score): high-score",
+  "Age",
+  "Sex (ref=Female): Male",                               # adjust to your exact level
+  "Subtype (ref=LUAD): LUSC",
+  "Subtype (ref=LUAD): SCLC",
+  "Tissue (ref=Primary): Lymph",
+  "Tissue (ref=Primary): Other",
+  "Stage (ref=Stage 4): Stage 1",
+  "Stage (ref=Stage 4): Stage 2",
+  "Stage (ref=Stage 4): Stage 3"
+)
+
+combined_df$term <- factor(combined_df$term, levels = term_order)
+
+ggplot(combined_df, aes(x = HR, y = factor)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.3) +
+  geom_point(aes(color = color_group), size = 2) +
+  scale_x_log10() +
+  scale_color_manual(
+    values = c("padj < 0.05" = "#C2007A",
+               "p < 0.05"    = "#FF8C00",
+               "ns"          = "grey50"),
+    name = ""
+  ) +
+  facet_wrap(~ term, ncol = 5) +            # 5 columns + order from factor levels
+  theme_bw() +
+  theme(
+    axis.text.y     = element_text(size = 12),
+    strip.text      = element_text(size = 13, face = "bold"),
+    legend.position = "bottom"
+  ) +
+  labs(
+    x = "Hazard Ratio (log scale)", y = "Factor",
+    caption = paste(
+      "Reference levels — Subtype: LUAD | Sample source: Primary Tissue",
+      "| Stage: Stage 1 | Sex: Female",
+      "\nCluster: high-score uses BH-adjusted p-value; other covariates use raw p-value"
+    )
+  )
+```

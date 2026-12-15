@@ -1,0 +1,313 @@
+---
+title: "04_saving-data-for-post-hoc-analysis"
+author: "Sareh Amerifar"
+date: "2026-04-16"
+output: html_document
+---
+
+## Loading packages
+```{r, results='hide'}
+
+library(data.table)
+library(MOFA2)
+#library(MOGI)
+library(ggplot2)
+library(pcaMethods)
+library(GSEABase)
+library(devtools)
+load_all("~/mogi-analysis/MOGI/R/")
+source("~/mogi-analysis/scripts/src/query_data.R")
+source("~/mogi-analysis/scripts/src/DEG.R")
+
+```
+
+## saving sorted MOFAobject and frequently used matrices and variables
+after choosing the most promissing result of MOGI based on the pareto plot
+preprocessing on the results ... sorting factors based on the explained variance and saving them on the mogi object "Final_resMOGI" for downstream analysis
+
+```{r}
+
+data_t=query(map_idPath = "~/testMOGI/mapId.RData")
+morphology=data_t$morphology
+pathResMOGI="~/testMOGI/resultsMogi/BigTEMPUS_initpca_BernoliFALSE_hidden1_beta100_min_genes10_fr_Hall0_fr_Curated0.8withHallmark.rds"
+
+##### reading chosen result of MOGI
+resMogi=readRDS(pathResMOGI)
+MOFAobject = resMogi$MOFAobject
+```
+
+## sorting MOFAobject
+sorting the latent obtained matrix and loading matrix which is saved in MOFAobject component of MOGI res by explained variance on exp views (it can be sum over all views)
+then filtering for top factors and renaming them with shorter pathname and if they are overwritten with (overwritten) then saving the results 
+
+
+```{r}      
+#extract components and weights
+
+
+####filtering most explain var##########
+##### Sort based on the variance explained by "exp" view
+r2_list <- calculate_variance_explained(MOFAobject)
+
+sorted_varExp <- names(sort((r2_list$r2_per_factor$group1[,"exp"]), decreasing = TRUE))
+
+View(r2_list$r2_per_factor$group1[sorted_varExp[1:50],])
+
+############# 25 top factors explain >50% variance of exp view
+plot_variance_explained(MOFAobject, max_r2=25,  factors=sorted_varExp[1:25])
+#View(r2_list$r2_per_factor$group1[sorted_varExp[1:25],])
+
+M = length(resMogi$data_norm)
+X_sorted <- resMogi$X_mean[, sorted_varExp]
+W_sorted <- resMogi$W_mean[, sorted_varExp]
+d <- sapply(resMogi$data_norm,ncol)
+Ds <- c(1,cumsum(d)+1) ; De <- cumsum(d)
+Wlist = list()
+for(m in 1:M){
+  Wlist[[m]] = W_sorted[Ds[m]:De[m],]
+}
+views = names(MOFAobject@data) #check_and_get_views(MOFAobject, "all")
+names(Wlist) = views
+MOFAobject@expectations$Z[['group1']] = as.matrix(X_sorted)
+MOFAobject@expectations$W = Wlist
+resMogi$sorted_MOFAobject=MOFAobject
+
+```
+
+
+
+```{r, results='hide'}
+### checking nonoverwritten on sorted factors
+nonOver0.05=checkNonOverwritten(k=25,object = resMogi,view = "exp", alpha = 0.05)
+
+nonOver0.05mat=as.matrix(nonOver0.05)
+nonOver0.05mat=t(nonOver0.05mat)
+write.table(nonOver0.05mat,file = "~/testMOGI/resultsMogi/nonOver0.05.txt",row.names = T,col.names = T)
+
+```
+
+## renaming the top latent factors with "Factor1..n" for overwritten and also using trimmed-neames of the geneset for non-overwriten
+```{r}
+nonOver0.05mat=as.matrix(read.table(file = "~/testMOGI/resultsMogi/nonOver0.05.txt",header = T))
+######### sorted latent variable and renaming top factors with overwritten
+############# 25 top factors explain >50% variance of exp view
+nonOver0.05mat=nonOver0.05mat[,1:25,drop = FALSE]
+length(which(nonOver0.05mat))
+
+
+set.seed(42)
+rownames(morphology)=morphology$patient_id
+
+data_matrix <- MOFAobject@expectations$Z[['group1']]
+all.equal(rownames(morphology),rownames(data_matrix))
+submat=data_matrix[,1:ncol(nonOver0.05mat)]
+trimmed_pathNames=substr(colnames(submat), 1, 40)
+length(trimmed_pathNames) == length(unique(trimmed_pathNames))
+unique_trimmed_pathNames <- make.unique(trimmed_pathNames)
+grepl("hidden", colnames(submat))
+###colnames submat#### if nonOver Or hidden keep the name####
+col_subMat=grepl("hidden", colnames(submat)) | as.vector(nonOver0.05mat[1,])
+overIndex=which(!col_subMat)
+col_subMat[col_subMat]=unique_trimmed_pathNames[col_subMat]
+col_subMat[overIndex]=paste0("Factor_",1:length(overIndex))
+colnames(submat)=col_subMat
+
+
+source("~/mogi-analysis/scripts/src/shortPathwayNames.R")
+short_names <- sapply(colnames(submat), clean_name)
+short_names=as.vector(short_names)
+colnames(submat)=short_names
+
+#########
+
+
+#saveRDS(MOFAobject,"~/testMOGI/resultsMogi/sorted_MOFAobject.rds")
+
+saveRDS(r2_list,"~/testMOGI/resultsMogi/MOFAobject_variance.rds")
+resMogi$top_latentFactor=submat
+# write.table(submat,file="~/testMOGI/resultsMogi/top_renamed_latentFactors.txt",row.names = T,col.names = T)
+
+```
+
+
+
+## rescoring MOFAobject
+changing MOfAobject factor scores based on enriched pathways (negative them if the informed pathways enriched in the low factor scores) 
+```{r, results='hide'}
+metadata=morphology
+source("~/mogi-analysis/scripts/src/gsea.R")
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+genesets <- getGmt(gmt_file)
+Filteredgeneset=resMogi$opts$termsKeep[-1]
+genesets_filtered <- genesets[names(genesets) %in% Filteredgeneset]
+reverse_ind=c()
+for (fact_ind in seq(1,ncol(submat))){
+
+  fact_score=submat[,fact_ind]
+  
+  
+  
+  q30 <- quantile(fact_score, 1/3, na.rm = TRUE)
+  q70 <- quantile(fact_score, 2/3, na.rm = TRUE)
+  
+  clusters_Q <- cut(fact_score,
+                    breaks = c(-Inf, q30, q70, Inf),
+                    labels = c(1, 3, 2),
+                    include.lowest = TRUE)
+  
+  table(clusters_Q)
+  names(clusters_Q)=rownames(submat)
+  
+  metadata$Q_cluster_factor=clusters_Q
+  
+  table(metadata$Q_cluster_factor)
+  
+  
+  
+  high_score= metadata %>% 
+    filter(Q_cluster_factor %in% c(2) )
+  
+  
+  
+  p_id_high_score=unlist(high_score[,"patient_id"])
+  
+  low_score=metadata %>% 
+    filter(Q_cluster_factor %in% c(1) )
+  
+  p_id_low_score=unlist(low_score[,"patient_id"])
+  
+  
+  
+  rownames(metadata)=metadata$patient_id
+  metadata_filtered=metadata[c(p_id_high_score,p_id_low_score),]
+  clustlow=rep(1,length(p_id_low_score))
+  clustHigh=rep(2,length(p_id_high_score))
+  
+  length(clustHigh)
+  length(clustlow)
+  
+  
+  #cluster_assignments <- consensus_results[[k]]$consensusClass
+  
+  degMat_list=list()
+  
+  
+  
+  exp_data=resMogi$data_norm$exp
+  
+  dim(exp_data)
+  
+  counter=1
+  clusters_list=list()
+  
+  metadata_filtered$Cluster=c(clustHigh,clustlow)
+  table(metadata_filtered$Cluster)
+  exp_data_filtered=exp_data[c(p_id_high_score,p_id_low_score),]
+  degMat_list=list()
+  ###### finding differentially expressed genes using limma
+  degMat_list[[1]]=limmaDeg(exp_data_filtered,metadata_filtered$Cluster)
+  
+  
+  #### pathway enrichment usign fgsea between high and low scores
+  res_fgseaMixedgeneSet_list=lapply(degMat_list,function(x){
+    gsea(topDeg = x,genesets = genesets_filtered,stat = "p")
+  })
+  
+  
+  ##########Visualize enriched pathways
+  
+  #### filtering for top 30 enriched pathways
+  topPathwaysCurated_list=lapply(res_fgseaMixedgeneSet_list, function(x){
+    x[order(padj)][1:30]
+  })
+  
+  names(topPathwaysCurated_list)="high-low"
+  
+  #########ploting top enriched pathways
+  # topPathwaysCurated_list=lapply(topPathwaysCurated_list, function(x){
+  #   x[, negLogPadj := -log10(padj)]
+  #   x[, direction := ifelse(NES < 0, "Up-in-high", "Down-in-high")]
+  # })
+  # 
+  # lapply(names(topPathwaysCurated_list), function(name){
+  #   topPathways <- topPathwaysCurated_list[[name]]
+  #   ggplot(topPathways, aes(x = reorder(pathway, negLogPadj), y = negLogPadj, fill = direction)) +
+  #     geom_col() +
+  #     coord_flip() +
+  #     scale_fill_manual(values = c("Up-in-high" = "red", "Down-in-high" = "blue")) +
+  #     labs(
+  #       x = "Pathway",
+  #       y = expression(-log[10](padj)),
+  #       fill = "Direction",
+  #       title = paste0("Top Enriched Pathways: ", name)
+  #     ) +
+  #     theme_minimal()
+  # })
+  ind_path=which(grepl(colnames(data_matrix)[fact_ind],res_fgseaMixedgeneSet_list[[1]]$pathway))
+  if(length(ind_path)>0)
+  {
+    if(res_fgseaMixedgeneSet_list[[1]]$NES[ind_path]>0)
+      reverse_ind=c(reverse_ind,fact_ind)
+  }
+}  
+  
+
+#MOFAobject@expectations$Z[['group1']]
+
+colnames(MOFAobject@expectations$Z[['group1']])[reverse_ind]
+colnames(MOFAobject@expectations$W$exp)[reverse_ind]
+colnames(MOFAobject@expectations$W$lof)[reverse_ind]
+
+# cols <- c(2, 8, 9, 12, 18, 21, 23)
+
+
+MOFAobject@expectations$Z[["group1"]][, reverse_ind] <-
+  -MOFAobject@expectations$Z[["group1"]][, reverse_ind]
+
+MOFAobject@expectations$W$exp[, reverse_ind] <-
+  -MOFAobject@expectations$W$exp[, reverse_ind]
+
+MOFAobject@expectations$W$lof[, reverse_ind] <-
+  -MOFAobject@expectations$W$lof[, reverse_ind]
+
+MOFAobject@expectations$W$cnv_amp[, reverse_ind] <-
+  -MOFAobject@expectations$W$cnv_amp[, reverse_ind]
+
+MOFAobject@expectations$W$cnv_del[, reverse_ind] <-
+  -MOFAobject@expectations$W$cnv_del[, reverse_ind]
+
+## adding the rescored latentfactors to the resMogi
+resMogi$sorted_rescored_MOFAobject=MOFAobject
+#saveRDS(MOFAobject,"~/testMOGI/resultsMogi/sorted_MOFAobject_rescored.rds")
+
+```
+
+## saving rescored top latent factors (enriched pathways in high scores)
+```{r}
+## rescoring top latent factors to match to the rescored latent factors in the MOFApbject
+
+data_matrix <- MOFAobject@expectations$Z[['group1']]
+all.equal(rownames(morphology),rownames(data_matrix))
+submat=data_matrix[,1:ncol(nonOver0.05mat)]
+trimmed_pathNames=substr(colnames(submat), 1, 40)
+length(trimmed_pathNames) == length(unique(trimmed_pathNames))
+unique_trimmed_pathNames <- make.unique(trimmed_pathNames)
+#grepl("hidden", colnames(submat))
+###colnames submat#### if nonOver Or hidden keep the name####
+col_subMat=grepl("hidden", colnames(submat)) | as.vector(nonOver0.05mat[1,])
+overIndex=which(!col_subMat)
+col_subMat[col_subMat]=unique_trimmed_pathNames[col_subMat]
+col_subMat[overIndex]=paste0("Factor_",1:length(overIndex))
+colnames(submat)=col_subMat
+
+
+#source("./shortPathwayNames.R")
+short_names <- sapply(colnames(submat), clean_name)
+short_names=as.vector(short_names)
+colnames(submat)=short_names
+resMogi$top_rescored_latentFactor=submat
+# write.table(submat,file="~/testMOGI/resultsMogi/top_renamed_latentFactors_rescored.txt",row.names = T,col.names = T)
+## updating Result mogi with sorted-MOFAobject, rescored MOFAobject, top latent factors and rescored latent factors (renamed factors matrix)
+saveRDS(resMogi,"~/testMOGI/resultsMogi/Final_resMOGI.rds")
+```
+

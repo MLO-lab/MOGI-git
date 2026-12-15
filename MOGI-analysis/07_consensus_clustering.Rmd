@@ -1,0 +1,766 @@
+---
+title: "07_Consensus_clustering_top_latentFactors"
+author: "Sareh Amerifar"
+date: "2026-04-16"
+output: html_document
+---
+## loading packages 
+```{r, results='hide'}
+library(ConsensusClusterPlus)
+setwd("~/mogi-analysis/scripts/")
+
+library(devtools)
+load_all("~/mogi-analysis/MOGI/R")
+library(MOFA2)
+library(ggplot2)
+library(dplyr)
+library(GSEABase)
+library(RColorBrewer)
+library(circlize)
+library(pheatmap)
+source("~/mogi-analysis/scripts/src/query_data.R")
+source("~/mogi-analysis/scripts/src/DEG.R")
+library(tidyr)
+
+source("~/mogi-analysis/scripts/src/Kaplan_Meier_general.R")
+library(survival)
+library(survminer)
+library(lubridate)
+
+
+```
+
+
+## loading data
+```{r,results='hide'}
+data_t=query("~/testMOGI/mapId.RData")
+morphology=data_t$morphology
+
+# submat = as.matrix(read.table("~/testMOGI/resultsMogi/top_renamed_latentFactors_rescored.txt",header = T))
+# resMogi = readRDS("~/testMOGI/resultsMogi/BigTEMPUS_initpca_BernoliFALSE_hidden1_beta100_min_genes10_fr_Hall0_fr_Curated0.8withHallmark.rds")
+resMogi = readRDS("~/testMOGI/resultsMogi/Final_resMOGI.rds")
+submat = resMogi$top_rescored_latentFactor
+```
+
+## running ConsensusClusterPlus and saving the results (you need to run it just once, it saves the result)
+```{r}
+submat_conses=t(submat)
+
+k=15
+par(mar = c(2, 2, 2, 2))
+results <- ConsensusClusterPlus(
+  submat_conses,            # matrix: features x samples
+  maxK = k,                       # max number of clusters to try (e.g., 2 to 6)
+  reps = 100,                    # number of subsampling iterations
+  pItem = 0.8,                    # proportion of items (samples) to subsample
+  pFeature = 1,                   # proportion of features (factors); 1 = all
+  clusterAlg = "hc",              # clustering algorithm: "hc" = hierarchical
+  distance = "pearson",           # distance metric (also "euclidean", etc.)
+  #distance = "spearman",
+  #seed = 123,
+  seed = 1234,
+  plot = NULL,
+  # save heatmap plots
+  #title = "ConsensusClustering_FactorScores"  # folder to save results
+
+)
+saveRDS(results,"~/testMOGI/resultsMogi/consensusClustering_results_maxk15.rds")
+
+```
+
+
+## after choosing the desired k based on the delta plot (elbow point in delta plot) plotting the heatmap
+```{r}
+
+results=readRDS("~/testMOGI/resultsMogi/consensusClustering_results_maxk15.rds")
+#results=readRDS("~/my-analysis/resultsMogi/consensusClustering_top25_exp.rds")
+
+submat_conses=t(submat)
+### k=7 is teh best k
+k=7
+metadata=morphology
+#rownames(metadata)=metadata$patient_id
+
+#cluster_assignments <- consensus_results[[k]]$consensusClass
+
+
+metadata$Cluster <- factor(results[[k]]$consensusClass[metadata$patient_id])
+rownames(metadata)=metadata$patient_id
+
+
+# Get the consensus clustering dendrogram
+consensus_dendrogram <- results[[k]]$consensusTree
+
+# Get the order of samples (same as in consensus heatmap)
+sample_order <- consensus_dendrogram$order
+ordered_samples <- colnames(submat_conses)[sample_order]
+
+
+cmat <- results[[k]]$consensusMatrix
+colnames(cmat) <- names(results[[k]]$consensusClass)
+rownames(cmat) <- names(results[[k]]$consensusClass)
+
+cmat_order=cmat[ordered_samples,ordered_samples]
+
+annotation_col <- metadata[ordered_samples, c("Cluster","cohort_id")]
+colnames(annotation_col)
+colnames(annotation_col)=c("Cluster","Path. Histology")
+
+annotation_col[] <- lapply(annotation_col, factor)
+rownames(annotation_col)=ordered_samples
+
+annotation_col_df <- as.data.frame(annotation_col)
+rownames(annotation_col_df) <- ordered_samples
+######### ploting results of the consensus with added color bar for cohort_id
+
+head(colnames(cmat))
+head(rownames(annotation_col_df))
+#identical(colnames(cmat),rownames(annotation_col_df))
+
+attr(annotation_col_df, "na.action") <- NULL
+pheatmap(cmat_order,
+         annotation_col = annotation_col_df,
+         cluster_rows = FALSE,
+         cluster_cols = FALSE,
+         show_rownames = FALSE,
+         show_colnames = FALSE,
+         main = paste("Consensus Matrix (k =", k, ")"))
+
+```
+
+## pathway enrichment to get the unique characteristics of each cons-cluster
+```{r}
+metadata=morphology
+
+metadata$Cluster <- factor(results[[k]]$consensusClass[metadata$patient_id])
+rownames(metadata)=metadata$patient_id
+
+#cluster_assignments <- consensus_results[[k]]$consensusClass
+
+degMat_list=list()
+
+
+
+exp_data=resMogi$data_norm$exp
+identical(rownames(metadata),rownames(exp_data))
+
+clusters_list=list()
+
+###### differentially expresiion analysis comparing each cluster vs other clusters 
+for(counter in 1:k){
+  #clusters=cluster_pairs[[counter]]
+  temp=metadata$Cluster
+  names(temp)=metadata$patient_id
+  temp=as.integer(temp)
+  temp <- ifelse(temp == counter, temp, 0)
+  temp = as.factor(temp)
+  clusters_list[[counter]]=temp
+  names(clusters_list)[counter]=paste0(counter,"_vs","_other")
+  degMat_list[[counter]]=limmaDeg(exp_data,temp)
+  names(degMat_list)[counter]=paste0(counter,"_vs","_other")
+}
+
+
+#######pathway enrichment 
+source("~/mogi-analysis/scripts/src/gsea.R")
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+
+genesets <- getGmt(gmt_file)
+
+Filteredgeneset=resMogi$opts$termsKeep[-1]
+genesets_filtered <- genesets[names(genesets) %in% Filteredgeneset]
+
+
+res_fgseaMixedgeneSet_list=lapply(degMat_list,function(x){
+  gsea(topDeg = x,genesets = genesets_filtered,stat = "p")
+})
+
+```
+
+
+## plotting top enriched pathways
+```{r}
+##########Visualize enriched pathways
+
+topPathwaysCurated_list=lapply(res_fgseaMixedgeneSet_list, function(x){
+  x[order(padj)][1:20]
+})
+
+topPathwaysCurated_list=lapply(topPathwaysCurated_list, function(x){
+  x[, negLogPadj := -log10(padj)]
+  x[, direction := ifelse(NES > 0, "Down", "Up")]
+})
+
+
+###########visulalize top Pathways
+lapply(names(topPathwaysCurated_list), function(name){
+  topPathways <- topPathwaysCurated_list[[name]]
+  ggplot(topPathways, aes(x = reorder(pathway, negLogPadj), y = negLogPadj, fill = direction)) +
+    geom_col() +
+    coord_flip() +
+    scale_fill_manual(values = c("Up" = "red", "Down" = "blue")) +
+    labs(
+      x = "Pathway",
+      y = expression(-log[10](padj)),
+      fill = "Direction",
+      title = paste0("Top Enriched Pathways: ", name)
+    ) +
+    theme_minimal()
+})
+
+
+```
+
+## estimated immune infiltration score comparision
+```{r}
+###############immune infiltration analysis ###########
+source("~/mogi-analysis/scripts/src/immune_infiltration.R")
+immune_res=list()
+
+rownames(metadata)=rownames(morphology)
+
+immune_res=list()
+cons_clusters=unique(metadata$Cluster)
+cluster=cons_clusters[1]
+for(cluster in cons_clusters){
+  temp=metadata$Cluster
+  names(temp)=metadata$patient_id
+  temp <- as.character(temp)
+  temp <- ifelse(temp == cluster, temp, "other")
+  table(temp)
+  temp = as.factor(temp)
+  
+  #identical(rownames(exp_data),names(temp))
+  new_metadata=metadata
+  new_metadata$Cluster=temp
+  immune_res[[cluster]]=immune_infiltration(new_metaData2_complete = data_t$metaData2,morphology_cluster = new_metadata,name=paste0(cluster,"_vs","_other"))
+  #names(immune_res)[cluster]=paste0(cluster,"_vs","_other")
+  
+}
+for(i in 1:length(immune_res)){
+  print(immune_res[[i]])
+}
+
+```
+
+## Renaming clusters based on the cluster charachteristics 
+```{r}
+new_metadata <- metadata %>%
+  mutate(Cluster = dplyr::recode(Cluster,
+                          "1" = "LUAD1_m",
+                          "2" = "SCLC_m",
+                          "3" = "LUAD2_m",
+                          "4" = "LUAD3_m",
+                          "5" = "LUSC_m",
+                          "6" = "LUAD4_m",
+                          "7" = "DETOX_m"
+                          ))
+ new_metadata$Cluster <- factor(new_metadata$Cluster, levels = c("LUAD1_m","LUAD2_m","LUAD3_m","LUAD4_m","DETOX_m","LUSC_m","SCLC_m"))
+ 
+```
+
+
+## changing the coloring with custom color set for consensus clusters 
+```{r}
+rownames(new_metadata)=new_metadata$patient_id
+annotation_col <- new_metadata[ordered_samples, c("Cluster","cohort_id")]
+colnames(annotation_col)[2]="Path. Histology"
+#annotation_col[] <- lapply(annotation_col, factor)
+rownames(annotation_col)=ordered_samples
+
+annotation_col_df <- as.data.frame(annotation_col)
+rownames(annotation_col_df) <- ordered_samples
+
+
+annotation_col_df$Cluster <- factor(annotation_col_df$Cluster, levels = c("LUAD1_m","LUAD2_m","LUAD3_m","LUAD4_m","MIXED_m","DETOX_m","LUSC_m","SCLC_m"))
+
+m_colors <- c(violet = "#503291", blue = "#0F69AF", green = "#149B5F", red = "#E61E50", 
+                  pink = "#EB3C96", lightblue = "#2DBECD", lightgreen = "#A5CD50",
+                  yellow = "#FFC832", palepink = "#E1C3CD", paleblue = "#96D7D2",
+                  palegreen = "#B4DC96", paleyellow = "#FFDCB9", grey = "#999999")
+cluster_colors <- c(
+  "LUAD1_m"="#503291",
+  "SCLC_m"="#EB3C96",
+  "LUAD2_m"="#0F69AF",
+  "LUSC_m"="#2DBECD",
+  "DETOX_m"="#A5CD50",
+  "LUAD3_m"="#FFC832",
+  "LUAD4_m"="#E1C3CD"
+)
+
+cohort_colors <- c(
+  "LUAD" = "#149B5F",
+  "LUSC" = "#FFDCB9",
+  "SCLC" = "#E61E50"
+)
+
+ann_colors <- list(
+  Cluster = cluster_colors,
+  cohort_id = cohort_colors
+)
+
+names(ann_colors)[2]="Path. Histology"
+
+attr(annotation_col_df, "na.action") <- NULL
+pheatmap(cmat_order,
+         annotation_col = annotation_col_df,
+         annotation_colors = ann_colors,
+         cluster_rows = FALSE,
+         cluster_cols = FALSE,
+         show_rownames = FALSE,
+         show_colnames = FALSE,
+         main = paste("Consensus Matrix (k =", k, ")"))
+
+```
+
+
+## survival comparision of cons-clusters (Kaplan-Meier)
+```{r}
+source("~/mogi-analysis/scripts/src/Kaplan_Meier_general.R")
+
+res <- KM_general(morphology = new_metadata, metaData2 = data_t$metaData2)
+fit <- res[["fit"]]
+merged_df <- res[["merged_df"]]
+
+ggsurvplot(
+  fit,
+  data = merged_df,
+  
+  
+  # --- Curve style ---
+  conf.int         = TRUE,
+  conf.int.alpha   = 0.1,
+  censor.shape     = "|",
+  censor.size      = 3,
+  surv.median.line = "hv",
+  
+  # --- Axes ---
+  xlab          = "Time (months)",
+  ylab          = "Overall Survival Probability",
+  xlim          = c(0, max(merged_df$survival_time_months, na.rm = TRUE)),
+  ylim          = c(0, 1),
+  break.time.by = 12,
+  surv.scale    = "percent",
+  
+  # --- Risk table ---
+  risk.table        = TRUE,
+  risk.table.height = 0.25,
+  risk.table.y.text = FALSE,
+  tables.theme      = theme_cleantable(),
+  
+  # --- Legend ---
+  legend.title = "Cluster",
+  legend       = c(0.85, 0.85),
+  legend.labs  = levels(merged_df$Cluster),
+  
+  # --- Colors & theme ---
+  palette  = cluster_colors,
+  ggtheme  = theme_classic2(base_size = 13),
+  title    = "Overall Survival by Cluster"
+)
+
+
+ggsurvplot(
+  fit,
+  data = merged_df,
+  pval = FALSE,
+  #conf.int = TRUE,
+  risk.table = TRUE,
+  risk.table.fontsize = 6,
+  legend.title = "Cluster",
+  palette = cluster_colors,
+  xlab                = "Time (month)",
+  ylab                = "Survival Probability",
+  #legend.labs = c("low", "medium","high"),  # must match number of strata
+  #palette = c("#E7B800","gray70", "#2E9FDF")
+)
+#plots$plot <- plots$plot + ggtitle(name)
+
+
+```
+
+
+
+```{r}
+library(dplyr)
+library(ggplot2)
+
+pairwise_df <- data.frame(
+  comparison = names(res$pairwise_pvals),
+  p_value    = unlist(res$pairwise_pvals)
+) %>%
+  mutate(
+    padj    = p.adjust(p_value, method = "BH"),  # multiple testing correction
+    sig     = as.character(padj < 0.05),
+    log10_p = -log10(p_value)
+  )
+
+```
+
+
+# adj.pval pairwise comparioson of log rank test
+```{r}
+# Split comparison into two columns
+pairwise_df <- pairwise_df %>%
+  tidyr::separate(comparison, into = c("group1", "group2"), sep = "_vs_")
+
+# Make symmetric (mirror)
+pairwise_mirror        <- pairwise_df
+pairwise_mirror$group1 <- pairwise_df$group2
+pairwise_mirror$group2 <- pairwise_df$group1
+
+pairwise_sym <- bind_rows(pairwise_df, pairwise_mirror)
+pairwise_sym$group1=factor(pairwise_sym$group1,levels= c("LUAD1_m","LUAD2_m","LUAD3_m","LUAD4_m","STROMAL_m","DETOX_m","LUSC_m","SCLC_m"))
+
+pairwise_sym$group2=factor(pairwise_sym$group2,levels= c("LUAD1_m","LUAD2_m","LUAD3_m","LUAD4_m","STROMAL_m","DETOX_m","LUSC_m","SCLC_m"))
+ggplot(pairwise_sym, aes(x = group1, y = group2, fill = sig)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = ifelse(sig == "TRUE", 
+                               formatC(padj, format = "e", digits = 1), 
+                               "ns")),
+            size = 3) +
+  scale_fill_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey90"),
+                    labels = c("ns", "padj < 0.05"), name = "") +
+  labs(x = "", y = "", title = "Pairwise Log-rank Tests") +
+  theme_classic(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+
+#cox analysis for cons-clusters
+
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_consCluster.R")
+
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+
+res=cox_reg_consensusCluster(metaData2 = data_t$metaData2,morphology_Cluster = new_metadata)
+```
+
+#forest plot
+```{r}
+
+tidy_check <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE)
+print(colnames(tidy_check))  # verify column names
+print(head(tidy_check))
+
+cox_tidy <- tidy_check %>%
+  filter(!is.na(.data$estimate)) %>%
+  dplyr::rename(HR        = estimate,
+         lower_CI  = conf.low,
+         upper_CI  = conf.high) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    ),
+    term = gsub("^Cluster",                    "Cluster (ref=LUAD1_m): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+
+plot<-ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+geom_point(aes(color = p.value < 0.05), size = 3) +
+geom_text(aes(label = label), vjust = -0.7, size = 3) +
+scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                   labels = c("ns", "p < 0.05"), name = "") +
+theme_bw() +
+theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4)) +
+labs(title = paste0("Hazard Ratios with 95% CI"),
+     x = "Hazard Ratio (log scale)", y = "")
+plot
+
+```
+
+# cox analysis for cons-clusters with therapy and immune scores added to covar
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_consCluster_therapy_immune.R")
+
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+
+therapy=data_t$therapy_tab[,c("patient_id","therapy_class_group")]
+new_meta_therpay_immune=merge(new_metadata,therapy,by="patient_id")
+
+# ind_therapy=which(grepl("therapy_class_group",colnames(new_meta_therpay_immune)))
+# colnames(new_meta_therpay_immune)[ind_therapy]="therapy"
+res=cox_reg_consensusCluster_therapy_immune(metaData2 = data_t$metaData2,morphology_Cluster = new_meta_therpay_immune)
+
+
+```
+
+#forest plot
+```{r}
+
+tidy_check <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE)
+print(colnames(tidy_check))  # verify column names
+print(head(tidy_check))
+
+cox_tidy <- tidy_check %>%
+  filter(!is.na(.data$estimate)) %>%
+  dplyr::rename(HR        = estimate,
+         lower_CI  = conf.low,
+         upper_CI  = conf.high) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    ),
+    term = gsub("^Cluster",                    "Cluster (ref=LUAD1_m): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Sample source (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 1): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO", term),
+    
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+
+plot<-ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+geom_point(aes(color = p.value < 0.05), size = 3) +
+geom_text(aes(label = label), vjust = -0.7, size = 3) +
+scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                   labels = c("ns", "p < 0.05"), name = "") +
+theme_bw() +
+theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4)) +
+labs(title = paste0("Hazard Ratios with 95% CI"),
+     x = "Hazard Ratio (log scale)", y = "")
+plot
+
+```
+
+# factor-cons cluster association with scatter    
+```{r}
+
+#annotation_col$factor_score=submat[,fact_ind]
+new_submat=data.frame(patient_id=rownames(submat),submat)
+newFact=colnames(new_submat)
+newFact=gsub("P53","Part. P53",newFact)
+newFact=gsub("hidden01","Uninformed",newFact)
+factors=newFact[-1]
+head(rownames(submat))
+colnames(new_submat)=newFact
+#colnames(new_submat)=factors
+metadata_factscore=merge(new_metadata,new_submat,by="patient_id")
+metadata_factscore$Cluster=as.factor(metadata_factscore$Cluster)
+#metadata$factor_score=submat[,fact_ind]
+
+library(ggplot2)
+
+# Example structure of your data
+# df has two columns: Cluster and FactorScore
+# df$Cluster should be a factor with 7 levels
+df=metadata_factscore
+
+#df$Cluster <- as.factor(df$Cluster)
+p=list()
+for(i in 1:25){
+  factor=factors[i]
+  
+
+  p[[i]]=ggplot(df, aes(x = Cluster, y = .data[[factor]], color = Cluster)) +
+    geom_jitter(width = 0.2, size = 2, alpha = 0.8) +
+    scale_color_manual(values = cluster_colors) +
+    theme_bw() +
+    theme(
+      axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+    ) +
+    # theme(axis.title.x = element_text(size = 16),
+    #       axis.title.y = element_text(size = 16))+
+    theme(axis.text.x = element_text(size = 12))+
+    labs(x = "Cluster", y = factor)
+
+
+
+# p[[i]]=ggplot(df, aes(x = Cluster, y = .data[[factor]], color = Cluster)) +
+#   geom_jitter(width = 0.2, size = 2, alpha = 0.8) +
+#   scale_color_manual(values = cluster_colors) +
+#   theme_bw()
+
+}
+p
+
+
+```
+## immune infiltration
+```{r}
+source("~/mogi-analysis/scripts/src/immune_infiltration_consCluster.R")
+res_immune <- immune_infiltration_consCluster(
+  new_metaData2_complete = data_t$metaData2,
+  morphology_cluster     = new_metadata,
+  name                   = "Clusters",
+  cluster_colors         = cluster_colors
+)
+
+# View together
+res_immune$combined
+
+# Or separately
+res_immune$violin
+res_immune$heatmap
+
+# Save
+#ggsave("immune_combined.pdf", res_immune$combined, width = 14, height = 14)
+```
+
+## immune infiltration comparision
+```{r}
+###############immune infiltration analysis ###########
+source("~/mogi-analysis/scripts/src/immune_infiltration.R")
+immune_res=list()
+
+rownames(new_metadata)=rownames(morphology)
+
+immune_res=list()
+cons_clusters=unique(new_metadata$Cluster)
+cluster=cons_clusters[1]
+for(cluster in cons_clusters){
+  temp=new_metadata$Cluster
+  names(temp)=new_metadata$patient_id
+  temp <- as.character(temp)
+  temp <- ifelse(temp == cluster, temp, "other")
+  table(temp)
+  temp = as.factor(temp)
+  
+  identical(rownames(exp_data),names(temp))
+  temp_metadata=new_metadata
+  temp_metadata$Cluster=temp
+  immune_res[[cluster]]=immune_infiltration(new_metaData2_complete = data_t$metaData2,morphology_cluster = temp_metadata,name=paste0(cluster,"_vs","_other"),cluster_colors = cluster_colors)
+  #names(immune_res)[cluster]=paste0(cluster,"_vs","_other")
+  
+}
+for(i in 1:length(immune_res)){
+  print(immune_res[[i]])
+}
+
+```
+
+
+##clinicaldata association with consensus clusters
+```{r}
+m_colors <- c(violet = "#503291", blue = "#0F69AF", green = "#149B5F", red = "#E61E50", 
+              pink = "#EB3C96", lightblue = "#2DBECD", lightgreen = "#A5CD50",
+              yellow = "#FFC832", palepink = "#E1C3CD", paleblue = "#96D7D2",
+              palegreen = "#B4DC96", paleyellow = "#FFDCB9", grey = "#999999")
+library(circlize)
+# 40 additional colors, custom palette
+custom_colors_ext <- colorRamp2(seq(from = 1, to = 40, by = 4), m_colors[1:10])  
+
+```
+
+```{r}
+source("~/mogi-analysis/scripts/src/concat_subtype_seg.R")
+# Sex
+# Age
+# metastatic status
+# sample source association
+# sample site_level1 association
+# segment
+# Thrapy
+meta2=data_t$metaData2
+meta2_filt=meta2[,c("patient_id","subject_sex","subject_age_at_diagnosis","sample_status_metastatic","sample_site_level_1","sample_disease_stage_group","sample_source")]
+meta2_filt=unique(meta2_filt)
+
+dim(meta2_filt)
+ind_blood=which(meta2_filt$sample_source=="Blood")
+ind_Unknown=which(meta2_filt$sample_source=="Unknown Site")
+meta2_filt=meta2_filt[-c(ind_blood,ind_Unknown),]
+dim(meta2_filt)
+length(which(is.na(meta2_filt$sample_disease_stage_group)))
+length(which(meta2_filt$sample_disease_stage_group=="Extensive"))
+unique(meta2_filt$sample_disease_stage_group)
+meta2_filt_clean=na.omit(meta2_filt)
+meta2_filt_clean=meta2_filt_clean[-which(meta2_filt_clean$sample_disease_stage_group=="Extensive"),]
+meta2_filt_clean=meta2_filt_clean[-which(meta2_filt_clean$sample_disease_stage_group=="Limited"),]
+library(stringr)
+meta2_filt_clean$sample_disease_stage_group <- str_extract(meta2_filt_clean$sample_disease_stage_group, "Stage\\s*\\d+")
+meta2_Cluster=merge(new_metadata[,c("patient_id","Cluster")],meta2_filt_clean,by="patient_id")
+dim(meta2_Cluster)
+
+meta2_Cluster$Age_Group <- cut(
+  as.numeric(meta2_Cluster$subject_age_at_diagnosis),
+  breaks = c(0, 50, 65, Inf),
+  labels = c("< 50", "50-65", "> 65"),
+  right  = FALSE
+)
+
+# colnames(meta2_Cluster)
+# [1] "patient_id"                 "Cluster"                    "subject_sex"               
+# [4] "subject_age_at_diagnosis"   "sample_status_metastatic"   "sample_site_level_1"       
+# [7] "sample_disease_stage_group" "sample_source"              "Age_Group"  
+colnames(meta2_Cluster)=c("patient_id","Cluster","Sex","Age","Metastatic_Status","Site_level","Stage","Sample_Source","Age_Group")
+segment=data_t$patient_segment[,c("patient_id","patient_segment_n30")]
+segment=na.omit(segment)
+segment$patient_segment_n30=concat_subtype_seg(segment$patient_segment_n30)
+therapy=data_t$therapy_tab[,c("patient_id","therapy_class_group")]
+therapy=na.omit(therapy)
+length(intersect(segment$patient_id,therapy$patient_id))
+meta2_segment=merge(meta2_Cluster,segment,by="patient_id")
+
+meta2_therapy=merge(meta2_Cluster,therapy,by="patient_id")
+
+
+meta2_therapy <- meta2_therapy %>%
+  mutate(therapy_class_group = gsub("Chemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Chemo + IO", therapy_class_group),
+         therapy_class_group = gsub("Chemotherapy", "Chemo", therapy_class_group),
+         therapy_class_group = gsub("Immunotherapy \\(IO\\) Checkpoint Inhibitor", "IO", therapy_class_group),
+         therapy_class_group = gsub("Tyrosine Kinase Inhibitors \\(TKI\\)", "TKI", therapy_class_group))
+
+
+```
+
+
+
+```{r}
+source("~/mogi-analysis/scripts/src/clinical_consCluster_association.R")
+res_clin <- clinical_cluster_association(
+  meta2_Cluster    = meta2_Cluster,
+  meta2_segment    = meta2_segment,
+  meta2_therapy    = meta2_therapy,
+  cluster_colors   = cluster_colors,
+  top_n_categories = 5
+)
+
+
+res_clin$panel_clinical
+res_clin$panel_segment
+res_clin$panel_therapy
+# ggsave("panel_clinical.pdf",  res_clin$panel_clinical, width = 12, height = 10)
+# ggsave("panel_segment.pdf",   res_clin$panel_segment,  width = 12, height = 6)
+# ggsave("panel_therapy.pdf",   res_clin$panel_therapy,  width = 12, height = 6)
+```
+

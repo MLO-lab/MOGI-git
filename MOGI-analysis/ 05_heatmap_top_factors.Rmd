@@ -1,0 +1,219 @@
+---
+title: "05_Plloting-heatmap-top-factors"
+author: "Zahra Moslehi updated by Sareh Amerifar"
+date: "2026-04-15"
+output: html_document
+---
+
+## loading packages
+```{r, results='hide'}
+setwd("~/testMOGI/")
+library(data.table)
+library(MOFA2)
+#library(MOGI)
+library(ggplot2)
+library(pcaMethods)
+library(GSEABase)
+library(devtools)
+source("~/mogi-analysis/scripts/src/query_data.R")
+
+```
+
+
+
+
+
+## prepration of data for pheatmap 
+
+```{r}
+
+data_t=query("~/testMOGI/mapId.RData")
+
+morphology=data_t$morphology
+metadata=morphology
+
+# MOFAobject=readRDS("~/testMOGI/resultsMogi/sorted_MOFAobject_rescored.rds")
+r2_list=readRDS("~/testMOGI/resultsMogi/MOFAobject_variance.rds")
+resMogi=readRDS("~/testMOGI/resultsMogi/Final_resMOGI.rds")
+# submat = as.matrix(read.table("~/testMOGI/resultsMogi/top_renamed_latentFactors_rescored.txt",header = T))
+
+MOFAobject = resMogi$sorted_rescored_MOFAobject 
+submat = resMogi$top_rescored_latentFactor
+
+
+class_sample=as.factor(morphology$cohort_id)
+#rownames(morphology)=morphology$sample
+
+
+names(class_sample)=rownames(submat)
+
+
+
+var_sorted = sort((r2_list$r2_per_factor$group1[,"exp"]), decreasing = TRUE)
+var_sorted=unlist(var_sorted)
+vars_all=r2_list$r2_per_factor$group1[names(var_sorted),]
+total_var=rowSums(vars_all)
+total_var_sorted = sort(total_var, decreasing = TRUE)
+var_sorted_trimmed=unlist(var_sorted)[1:ncol(submat)]
+vars_all=r2_list$r2_per_factor$group1[names(var_sorted_trimmed),]
+rownames(vars_all)=colnames(submat)
+vars_all_df <- as.data.frame(vars_all)  # should already have matching rownames
+rownames(vars_all_df)=colnames(submat)
+total_var=rowSums(vars_all)
+
+col_annotation <- data.frame(
+  vars_all_df                          # adds 4 more bars, one per factor
+)
+names(var_sorted_trimmed)=colnames(submat)
+
+col_annotation <- data.frame(
+  Variance = total_var
+)
+
+class_sample <- data.frame(subtype = class_sample)  # if it's a
+library(pheatmap)
+
+
+cohort_colors <- c(
+  "LUAD" = "#149B5F",
+  "LUSC" = "#FFDCB9",
+  "SCLC" = "#E61E50"
+)
+
+ann_colors <- list(subtype = cohort_colors)
+
+
+
+```
+
+
+```{r}
+pheatmap(
+  submat,
+  annotation_row = class_sample,
+  annotation_col = col_annotation,
+  annotation_colors = ann_colors,   # <-- custom colors here
+  show_colnames = TRUE,
+  show_rownames = FALSE
+)
+
+
+```
+
+
+
+## Changing the color for variance bar
+```{r}
+library(RColorBrewer)
+
+#variance_colors <- colorRampPalette(c("lightcyan1", "lightseagreen"))(15)
+pal_fun <- colorRampPalette(brewer.pal(9, "RdPu"))
+pal <- pal_fun(14)
+
+
+
+# Combine in annotation_colors
+ann_colors <- list(
+  subtype = cohort_colors,
+  Variance = pal
+)
+
+
+
+# Plot without annotation label
+
+# Plot
+pheatmap(
+  submat,
+  annotation_row = class_sample,
+  annotation_col = col_annotation,
+  annotation_colors = ann_colors,
+  show_colnames = TRUE,
+  show_rownames = FALSE,
+  
+)
+```
+
+## changing distance to correlation
+```{r}
+ph=pheatmap(
+  submat,
+  annotation_row = class_sample,
+  annotation_col = col_annotation,
+  annotation_colors = ann_colors,
+  show_colnames = TRUE,
+  show_rownames = FALSE,
+  clustering_distance_rows = "correlation",
+  clustering_distance_cols = "correlation"
+  
+)
+
+```
+
+
+## distance = correlation and Z-score normalization
+```{r}
+
+submat_z <- scale(submat, center = TRUE, scale = TRUE)
+
+
+col_means <- colMeans(submat_z)
+print(col_means)
+
+col_sds <- apply(submat_z, 2, sd)
+print(col_sds)
+
+
+ph=pheatmap(
+  submat_z,
+  annotation_row = class_sample,
+  annotation_col = col_annotation,
+  annotation_colors = ann_colors,
+  show_colnames = TRUE,
+  show_rownames = FALSE,
+  clustering_distance_rows = "correlation",
+  clustering_distance_cols = "correlation"
+  
+)
+
+```
+
+## min–max scaling to the range [-1, 1], distance = correlation
+```{r}
+submat_scaled <- apply(submat, 2, function(x) {
+  rng <- range(x, na.rm = TRUE)  # get min and max
+  min_x <- rng[1]
+  max_x <- rng[2]
+  if (max_x == min_x) return(rep(0, length(x)))  # avoid division by zero
+  2 * (x - min_x) / (max_x - min_x) - 1
+})
+
+ph=pheatmap(
+  submat_scaled,
+  annotation_row = class_sample,
+  annotation_col = col_annotation,
+  annotation_colors = ann_colors,
+  show_colnames = TRUE,
+  show_rownames = FALSE,
+  clustering_distance_rows = "correlation",
+  clustering_distance_cols = "correlation"
+  
+)
+
+```
+
+
+## min–max scaling to the range [-1, 1], distance = euclidean
+```{r}
+pheatmap(
+  submat_scaled,
+  annotation_row = class_sample,
+  annotation_col = col_annotation,
+  annotation_colors = ann_colors,
+  show_colnames = TRUE,
+  show_rownames = FALSE,
+  
+)
+```
+
+

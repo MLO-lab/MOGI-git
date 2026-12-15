@@ -1,0 +1,27 @@
+Package: MOGI
+Type: Package
+Title: Multi-omics data analysis with Gibbs Sampling
+Version: 1.0.0
+Date: 2026-4-13
+Authors@R: c(person("Florian", "Buettner", role = c("aut","cre"),
+			email = "buettner@med.uni-frankfurt.de"),
+		person("Sareh", "Amerifar", role = c("aut"),
+		     email = "sare.amerifar@gmail.com"))
+Author: Florian Buettner [aut, cre],
+  Sareh Amerifar [aut]
+Maintainer: Sareh Amerifar <sare.amerifar@gmail.com>
+Description: Multi-omics data analysis via informed sparse Group Factor Analysis. The model is specified in Qoku & Buettner AISTATS 2023 and inferred with Gibbs sampling, as presented originally by Virtanen et al. (2012), and extended in Klami et al. (2015) <DOI:10.1109/TNNLS.2014.2376974>.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Imports:
+    MOFA2,
+    pcaMethods,
+    GSEABase,
+    methods,
+    stats
+biocViews:
+RoxygenNote: 7.3.2
+NeedsCompilation: no
+Packaged: 2023-12-21 08:56:39 UTC; buettner
+Repository: None
+Date/Publication: 2026-4-13 09:20:02 UTC

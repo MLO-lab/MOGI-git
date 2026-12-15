@@ -1,0 +1,167 @@
+---
+title: "08_factor_clinical_association"
+author: "Sareh Amerifar"
+date: "2026-04-29"
+output: html_document
+---
+
+```{r, results='hide'}
+setwd("~/testMOGI/")
+library(data.table)
+library(MOFA2)
+library(ggplot2)
+library(GSEABase)
+library(forcats)
+library(dplyr)
+library(tidyr)
+library(ggforce)
+
+source("~/mogi-analysis/scripts/src/query_data.R")
+source("~/mogi-analysis/scripts/src/concat_subtype_seg.R")
+```
+
+
+```{r}
+data_t=query(map_idPath = "~/testMOGI/mapId.RData")
+resMogi=readRDS("~/testMOGI/resultsMogi/Final_resMOGI.rds")
+MOFAobject=resMogi$sorted_rescored_MOFAobject
+submat=resMogi$top_rescored_latentFactor
+newFact=colnames(submat)
+```
+
+
+##clinical factor association plot
+
+```{r}
+
+my_colors<- c(
+  "deepskyblue",
+  "cornsilk2",
+  "brown1")
+  
+source("~/mogi-analysis/scripts/src/concat_subtype_seg.R")
+# Sex
+# Age
+# metastatic status
+# sample source association
+# sample site_level1 association
+# segment
+# Thrapy
+meta2=data_t$metaData2
+meta2_filt=meta2[,c("patient_id","subject_sex","subject_age_at_diagnosis","sample_status_metastatic","sample_site_level_1","sample_disease_stage_group","sample_source")]
+meta2_filt=unique(meta2_filt)
+
+dim(meta2_filt)
+ind_blood=which(meta2_filt$sample_source=="Blood")
+ind_Unknown=which(meta2_filt$sample_source=="Unknown Site")
+meta2_filt=meta2_filt[-c(ind_blood,ind_Unknown),]
+dim(meta2_filt)
+length(which(is.na(meta2_filt$sample_disease_stage_group)))
+length(which(meta2_filt$sample_disease_stage_group=="Extensive"))
+unique(meta2_filt$sample_disease_stage_group)
+meta2_filt_clean=na.omit(meta2_filt)
+meta2_filt_clean=meta2_filt_clean[-which(meta2_filt_clean$sample_disease_stage_group=="Extensive"),]
+meta2_filt_clean=meta2_filt_clean[-which(meta2_filt_clean$sample_disease_stage_group=="Limited"),]
+library(stringr)
+meta2_filt_clean$sample_disease_stage_group <- str_extract(meta2_filt_clean$sample_disease_stage_group, "Stage\\s*\\d+")
+# meta2_Cluster=merge(new_metadata[,c("patient_id","Cluster")],meta2_filt_clean,by="patient_id")
+# dim(meta2_Cluster)
+
+meta2_filt_clean$Age_Group <- cut(
+  as.numeric(meta2_filt_clean$subject_age_at_diagnosis),
+  breaks = c(0, 50, 65, Inf),
+  labels = c("< 50", "50-65", "> 65"),
+  right  = FALSE
+)
+
+colnames(meta2_filt_clean)
+# [1] "patient_id"                 "Cluster"                    "subject_sex"               
+# [4] "subject_age_at_diagnosis"   "sample_status_metastatic"   "sample_site_level_1"       
+# [7] "sample_disease_stage_group" "sample_source"              "Age_Group"  
+colnames(meta2_filt_clean)=c("patient_id","Sex","Age","Metastatic_Status","Site_level","Stage","Sample_Source","Age_Group")
+segment=data_t$patient_segment[,c("patient_id","patient_segment_n30")]
+segment=na.omit(segment)
+segment$patient_segment_n30=concat_subtype_seg(segment$patient_segment_n30)
+therapy=data_t$therapy_tab[,c("patient_id","therapy_class_group")]
+therapy=na.omit(therapy)
+length(intersect(segment$patient_id,therapy$patient_id))
+meta2_segment=merge(meta2_filt_clean,segment,by="patient_id")
+
+meta2_therapy=merge(meta2_filt_clean,therapy,by="patient_id")
+
+
+
+immune_data=data_t$metaData2[,c("patient_id","analysis_infiltration_b_cells","analysis_infiltration_cd4_cells","analysis_infiltration_cd8_cells","analysis_infiltration_nk_cells","analysis_infiltration_macrophage_cells","analysis_infiltration_immune_cells")]
+immune_data=unique(immune_data)
+dim(immune_data)
+immune_data=na.omit(immune_data)
+dim(immune_data)
+colnames(immune_data)[2:7]=c("B","CD4","CD8","NK","Mac.","Imm")
+
+meta2_filt_clean=merge(meta2_filt_clean,immune_data,by="patient_id")
+  
+
+```
+
+```{r}
+source("~/mogi-analysis/scripts/src/plot_factor_all_covars.R")
+age_df <- unique(na.omit(meta2_filt_clean[, c("patient_id", "Age_Group")]))
+
+# Stage (already extracted as "Stage X")
+stage_df <- unique(na.omit(meta2_filt_clean[, c("patient_id", "Stage")]))
+
+# Others — straight pulls
+sex_df        <- unique(na.omit(meta2_filt_clean[, c("patient_id", "Sex")]))
+metastatic_df <- unique(na.omit(meta2_filt_clean[, c("patient_id", "Metastatic_Status")]))
+site_df       <- unique(na.omit(meta2_filt_clean[, c("patient_id", "Site_level")]))
+source_df     <- unique(na.omit(meta2_filt_clean[, c("patient_id", "Sample_Source")]))
+
+# Build the list and plot
+covar_list <- list(
+  Age        = age_df,
+  Stage      = stage_df,
+  Sex        = sex_df,
+  Metastatic = metastatic_df,
+  Site       = site_df,
+  Source     = source_df
+)
+
+newFact=gsub("P53","Part. P53",newFact)
+newFact=gsub("hidden01","Uninformed",newFact)
+colnames(submat)=newFact
+
+plot_factor_all_covars(submat, covar_list, cluster_colors = my_colors, min_group_size = 15)
+```
+
+
+```{r}
+source("~/mogi-analysis/scripts/src/plot_factor_covar.R")
+my_colors <- c(low = "deepskyblue", medium = "cornsilk2", high = "brown1")
+
+# Age (preprocess first)
+age_df <- unique(na.omit(meta2_filt[, c("patient_id", "subject_age_at_diagnosis")]))
+age_df$subject_age_at_diagnosis <- cut(
+  as.numeric(age_df$subject_age_at_diagnosis),
+  breaks = c(0, 50, 65, Inf), labels = c("< 50", "50-65", "> 65"), right = FALSE
+)
+plot_factor_covar(submat, age_df, "subject_age_at_diagnosis",
+                  cluster_colors = my_colors, y_label = "Age Group")
+
+# Stage (preprocess first)
+stage_df <- unique(na.omit(meta2[, c("patient_id", "sample_disease_stage_group")]))
+stage_df <- stage_df[!stage_df$sample_disease_stage_group %in% c("Extensive", "Limited"), ]
+stage_df$sample_disease_stage_group <- str_extract(stage_df$sample_disease_stage_group, "Stage\\s*\\d+")
+plot_factor_covar(submat, stage_df, "sample_disease_stage_group",
+                  cluster_colors = my_colors, y_label = "Stage")
+
+# Metastatic (no preprocessing needed)
+meta_df <- unique(na.omit(meta2[, c("patient_id", "sample_status_metastatic")]))
+plot_factor_covar(submat, meta_df, "sample_status_metastatic",
+                  cluster_colors = my_colors, y_label = "Metastatic Status")
+
+# Sex, site, source — same pattern
+sex_df <- unique(na.omit(meta2[, c("patient_id", "subject_sex")]))
+plot_factor_covar(submat, sex_df, "subject_sex", cluster_colors = my_colors)
+
+```
+

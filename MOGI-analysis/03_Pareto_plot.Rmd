@@ -1,0 +1,170 @@
+---
+title: "03_Pareto_plot"
+author: "Zahra Moslehi updated by Sareh Amerifar"
+date: "2026-04-14"
+output: html_document
+---
+
+## loading packages
+
+```{r }
+knitr::opts_knit$set(root.dir = "~/testMOGI")
+library(data.table)
+library(MOFA2)
+library(ggplot2)
+library(pcaMethods)
+library(GSEABase)
+library(devtools)
+load_all("~/mogi-analysis/MOGI/R/")
+```
+
+## used parameter in running mogi to load the results
+
+```{r}
+ber=FALSE
+init="pca"
+min_genes = 10
+gn_fraction_Hallmark=0.9 ##17
+gn_fraction_Curated=0.8
+list_df=list()
+```
+
+
+## providing variance and num nonoverwritten factors for pareto plot 
+
+making a dataframe for all the results of mogi with number of nonOverwritten factors and explained variance 
+```{r}
+
+folder="~/testMOGI/resultsMogi/"
+num_nonOver=vector(mode = "numeric")
+total_var=vector(mode = "numeric")
+exp_sumVar=vector(mode="numeric")
+nonOverPath=list()
+nonOverPathIntop20=list()
+hidden=vector(mode = "numeric")
+betas=vector(mode = "numeric")
+total_varInformed=vector(mode = "numeric")
+exp_sumVarInformed=vector(mode="numeric")
+top20Factors20=list()
+percent_nonOverin20=vector(mode="numeric")
+
+# for (n_hidden in c(1,2,3)) {
+#     for (Beta in c(1,10,20,40,80,100,200)) { 
+for (n_hidden in c(1)) {
+    for (Beta in c(100)) { 
+      res=readRDS(paste0(folder,"BigTEMPUS","_init",init,"_Bernoli",ber,"_hidden", n_hidden, "_beta", Beta,"_min_genes", min_genes,"_fr_Hall", gn_fraction_Hallmark,"_fr_Curated", gn_fraction_Curated, "withHallmark.rds"))
+      
+      model = res
+      opts=model$opts
+      
+      binary_matrix=opts$binary_genesets
+      
+      MOFAobject = model$MOFAobject
+      
+      #extract components and weights
+      
+      
+      ####filtering most explain var##########
+      ##### Sort based on the variance explained by "exp" view
+      r2_list <- calculate_variance_explained(MOFAobject)
+      
+      sorted_varExp <- names(sort((r2_list$r2_per_factor$group1[,"exp"]), decreasing = TRUE))
+      
+      plot_variance_explained(MOFAobject, max_r2=25,  factors=sorted_varExp[1:25])
+      #View(r2_list$r2_per_factor$group1[sorted_varExp[1:25],])
+      
+      M = length(model$data_norm)
+      X_sorted <- model$X_mean[, sorted_varExp]
+      W_sorted <- model$W_mean[, sorted_varExp]
+      d <- sapply(model$data_norm,ncol)
+      Ds <- c(1,cumsum(d)+1) ; De <- cumsum(d)
+      Wlist = list()
+      for(m in 1:M){
+        Wlist[[m]] = W_sorted[Ds[m]:De[m],]
+      }
+      views = names(MOFAobject@data) #check_and_get_views(MOFAobject, "all")
+      names(Wlist) = views
+      MOFAobject@expectations$Z[['group1']] = as.matrix(X_sorted)
+      MOFAobject@expectations$W = Wlist
+      st=Sys.time()
+      nonOverMat=checkNonOverwritten(k=opts$K,object = model,view = "exp", alpha = 0.05)
+      #nonOverMat=nonOver(k=30,MOFAobject = MOFAobject,view = "exp", binary_matrix = binary_matrix, alpha = 0.05)
+      nonOverMat=as.matrix(nonOverMat)
+      nonOverMat=t(nonOverMat)
+      nd=Sys.time()
+      betas=c(betas,Beta)
+      hidden=c(hidden,n_hidden)
+      num_nonOver=c(num_nonOver,rowSums(nonOverMat))
+      matSorted=r2_list$r2_per_factor$group1[sorted_varExp[1:opts$K],]
+      
+      
+      total_var=c(total_var,sum(matSorted))
+      exp_sumVar=c(exp_sumVar,sum(matSorted[,"exp"]))
+      nonoverPathways=names(which(nonOverMat[1,]))
+      nonOverfac=nonoverPathways
+      subMatInformed=matSorted[nonOverfac,]
+      total_varInformed=c(total_varInformed,sum(subMatInformed))
+      exp_sumVarInformed=c(exp_sumVarInformed,sum(subMatInformed[,"exp"]))
+      submat20=matSorted[1:20,]
+      top20fact=rownames(submat20)
+      top20Factors20=append(top20Factors20,list(top20fact))
+      nonoverPathways20=names(which(nonOverMat[1,1:20]))
+      nonOverPathIntop20=append(nonOverPathIntop20,list(nonoverPathways20))
+      nonOverPath=append(nonOverPath,list(nonoverPathways))
+      num_hidden_top20=length(which(grepl("hidden",top20fact)))
+      percentNonOver=length(nonoverPathways20)/(20-num_hidden_top20)
+      percent_nonOverin20=c(percent_nonOverin20,percentNonOver)
+      
+    }
+    
+  }
+df=data.frame("n_hidden"=hidden,"Beta"=betas,"number_nonOver"=num_nonOver,"total_var_across_all"=total_var,"total_var_exp"=exp_sumVar,"informed_var_all"=total_varInformed,"informed_var_exp"=exp_sumVarInformed,"percentIn20"=percent_nonOverin20,"nonOverPathways"=I(nonOverPath),"nonOverPath20"=I(nonOverPathIntop20),"top20Factors"=I(top20Factors20))
+saveRDS(df,"~/testMOGI/resultsMogi/list_var_nonOver_paret_data.rds")
+
+```
+## Pareto front plot
+plotting scatter plot
+
+``` {r}
+library(ggplot2)
+library(dplyr)
+
+df=readRDS("~/testMOGI/resultsMogi/list_var_nonOver_paret_data.rds")
+pareto_front <- df %>%
+  mutate(dominant = !sapply(seq_len(n()), function(i) {
+    any(df$number_nonOver > df$number_nonOver[i] &
+          df$informed_var_all > df$informed_var_all[i])
+  }))
+
+
+p=ggplot(pareto_front, aes(x = number_nonOver, y = informed_var_all)) +
+  geom_point(aes(shape = as.factor(Beta), color = as.factor(Beta), 
+                 alpha = n_hidden), size = 3) +
+  geom_text(
+    data = pareto_front %>% filter(dominant == TRUE),
+    aes(label = paste("β=", Beta, ", n_hidden=", round(n_hidden, 2), sep = "")),
+    hjust = 1, vjust = -0.3, size = 4
+  ) +
+  labs(
+    title = paste("Pareto Front Plot"),
+    x = "Non-overwritten factors",
+    y = "Informed_total_variance"
+  ) +
+  scale_shape_manual(values = c(15, 16, 17, 18, 19, 20, 21, 22)) +  # Symbols for beta
+  scale_alpha_continuous(range = c(1, 0.1)) +  # Reverse alpha: 1 is darker, 0.1 is lighter
+  theme_minimal() +
+  theme(
+    legend.position = "right",  # Position of the legend
+    legend.title = element_text(size = 10),  # Adjust legend title size if needed
+    legend.text = element_text(size = 8),    # Adjust legend text size if needed
+    legend.key.width = unit(1.5, "cm"),       # Adjust width of legend keys
+    legend.box.margin = margin(0, 0, 0, 0),  # Remove extra margins around legend box
+    axis.title.x = element_text(size = 18),   # Increase x-axis label font size
+    axis.title.y = element_text(size = 18)    # Increase y-axis label font size
+  )
+print(p)
+
+
+```
+
+

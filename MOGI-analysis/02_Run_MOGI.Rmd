@@ -1,0 +1,170 @@
+---
+title: "02_Run_MOGI"
+author: "Florian Buettner updated by Zahra Moslehi and Sareh Amerifar"
+date: "2026-04-13"
+output: html_document
+---
+
+##importing needed packages
+## if you don't have these packages you need to first install them
+
+```{r, results='hide'}
+library(data.table)
+library(MOFA2)
+library(MOGI)
+library(ggplot2)
+library(pcaMethods)
+library(GSEABase)
+library(devtools)
+#load_all("~/mogi-analysis/MOGI/R/")
+
+```
+
+## Loading the data
+
+```{r}
+load("~/testMOGI/df_variables_Bigdata.RData")
+cnv_a=df.cnv.a
+cnv_d=df.cnv.d
+exp=df.set.m 
+snv=df.snv.b
+
+load("~/testMOGI/mapId.RData")
+morphology_tempus <- df.met
+rownames(morphology_tempus)=morphology_tempus$patient_id
+
+# all.equal(rownames(snv),map_id$exp_patient_id)
+# all.equal(rownames(exp),map_id$exp_patient_id)
+# all.equal(rownames(cnv_a),map_id$exp_patient_id)
+# all.equal(rownames(cnv_d),map_id$exp_patient_id)
+# all.equal(rownames(morphology_tempus),map_id$exp_patient_id)
+
+cnv_a=cnv_a[map_id$exp_patient_id,]
+cnv_d=cnv_d[map_id$exp_patient_id,]
+exp=exp[map_id$exp_patient_id,]
+snv=snv[map_id$exp_patient_id,]
+morphology_tempus=morphology_tempus[map_id$exp_patient_id,]
+
+dim(cnv_a)
+dim(cnv_d)
+dim(snv)
+dim(exp)
+# Remove Prefix
+cnv_a_colN=colnames(cnv_a)
+cnv_d_colN=colnames(cnv_d)
+exp_colN=colnames(exp)
+snv_colN=colnames(snv)
+#exp_small_colN=colnames(exp_small)
+cnv_d_colN=gsub("del_", "", cnv_d_colN)
+cnv_a_colN=gsub("amp_", "", cnv_a_colN)
+exp_colN=gsub("set_", "", exp_colN)
+snv_colN=gsub("snvbin_", "", snv_colN)
+colnames(cnv_a)=cnv_a_colN
+colnames(cnv_d)=cnv_d_colN
+colnames(exp)=exp_colN
+colnames(snv)=snv_colN
+
+
+# Compute the LoF matrix
+missing_cols <- setdiff(colnames(cnv_d), colnames(snv))
+for (col in missing_cols) {
+  snv <- cbind(snv, setNames(data.frame(rep(0, nrow(snv))), col))
+}
+snv <- snv[, colnames(cnv_d)]
+#common_rows <- intersect(rownames(cnv_d), rownames(snv))
+#cnv_d <- cnv_d[common_rows, , drop = FALSE]
+#snv <- snv[common_rows, , drop = FALSE]
+snv <- do.call(cbind, snv)
+lof <- pmax(cnv_d, snv)
+
+data=list(cnv_a,cnv_d,lof,exp)
+names(data)=c("cnv_amp","cnv_del","lof","exp")
+
+```
+
+
+## using saved .gmt file (pathways file to inform the model)
+```{r}
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+genesets <- GSEABase::getGmt(gmt_file)
+
+```
+
+
+## parameter setting
+if you want to use Bernouli distribution for binary views set opts$bernoulli=TRUE
+otherwise it uses gaussian distribution for all views) default value is opts$bernoulli=FALSE
+
+```{r}
+opts <- getDefaultOpts()
+opts$spikeW = "element"
+opts$ARDW = "element"
+opts$imputation = "conservative"
+opts$iter.max = 5000
+min_genes = 10
+gn_fraction_Hallmark=0.9 
+gn_fraction_Curated=0.8  
+opts$initHidden="pca"
+opts$bernoulli= FALSE
+```
+
+
+## normalization and opts parameter setting
+
+```{r}
+
+if(!opts$bernoulli){
+  data_norm = normalizeData_nonBern(data, type = "scaleSources") #normalization:center, scaleOverall, scaleSources, scaleFeatures
+} else {
+  data_norm = normalizeData_Bern(data, type = "scaleSources")
+}
+
+n_hidden =1
+opts <- processGeneSets(data, opts, genesets, idx_informed = 4, n_hidden = n_hidden, min_genes = min_genes, gn_fraction_Hallmark=gn_fraction_Hallmark, gn_fraction_Curated=gn_fraction_Curated)
+opts$n_latent
+
+```
+
+
+## creating an initial MOFAobject
+```{r}
+MOFAobject <- MOFA2::create_mofa(lapply(data_norm$train,t))
+plot_data_overview(MOFAobject)
+morphology=morphology_tempus
+colnames(morphology)=gsub("patient_id","sample",colnames(morphology))
+samples_metadata(MOFAobject) = morphology
+```
+
+
+## running and saving the MOGI results 
+```{r}
+base_dir <- file.path(path.expand("~"), "testMOGI")
+sub_dir  <- file.path(base_dir, "resultsMogi")
+
+if (!dir.exists(sub_dir)) {
+  dir.create(sub_dir)
+}
+
+set.seed(123)
+for (n_hidden in c(1,2,3)) {
+  for (Beta in c(1,10,20,40,80,100,200)) {
+    # Update opts with the new n_hidden value
+    print(n_hidden)
+    opts <- processGeneSets(data, opts, genesets, idx_informed = 4, n_hidden = n_hidden, min_genes = min_genes, gn_fraction_Hallmark=gn_fraction_Hallmark, gn_fraction_Curated=gn_fraction_Curated)
+    opts$prior.beta.on=c(Beta,1)
+    opts$prior.beta.off=c(1,Beta)
+    res <- mogi(object = MOFAobject,Y=data_norm$train,opts=opts)
+    filename <- paste0("~/testMOGI/resultsMogi/BigTEMPUS","_init",opts$initHidden,"_Bernoli",opts$bernoulli,"_hidden", n_hidden, "_beta", Beta,"_min_genes", min_genes,"_fr_Hall", gn_fraction_Hallmark,"_fr_Curated", gn_fraction_Curated, "withHallmark.rds")
+    print(filename)
+    saveRDS(res, file = filename)
+
+  }
+}
+
+```
+
+
+
+
+
+

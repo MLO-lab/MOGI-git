@@ -1,0 +1,2537 @@
+---
+title: "11_B_cells_factor_analysis"
+author: "Sareh Amerifar"
+date: "2026-05-06"
+output: html_document
+---
+
+
+```{r, results='hide'}
+setwd("~/testMOGI/")
+library(data.table)
+library(MOFA2)
+library(ggplot2)
+library(GSEABase)
+library(forcats)
+library(dplyr)
+library(tidyr)
+library(ggforce)
+
+source("~/mogi-analysis/scripts/src/query_data.R")
+source("~/mogi-analysis/scripts/src/concat_subtype_seg.R")
+source("~/mogi-analysis/scripts/src/DEG.R")
+source("~/mogi-analysis/scripts/src/gsea.R")
+source("~/mogi-analysis/scripts/src/shortPathwayNames.R")
+source("~/mogi-analysis/scripts/src/immune_infiltration.R")
+source("~/mogi-analysis/scripts/src/immune_infiltration_cohort.R")
+```
+
+
+#loading data and mogi result
+```{r}
+data_t=query(map_idPath = "~/testMOGI/mapId.RData")
+resMogi=readRDS("~/testMOGI/resultsMogi/Final_resMOGI.rds")
+
+MOFAobject=resMogi$sorted_rescored_MOFAobject
+submat=resMogi$top_rescored_latentFactor
+submat_df=data.frame("patient_id"=rownames(submat),submat)
+```
+
+#filtering factor (low-high score) and performing geneset enrichment
+```{r}
+morphology=data_t$morphology
+fact_ind=which(grepl("B_cells",colnames(submat)))
+fact_score=submat[,fact_ind]
+
+names(fact_score)=rownames(submat)
+
+fact_table=data.frame(fact_score=fact_score,patient_id=names(fact_score))
+
+#View(fact_table)
+
+
+fact_morph=merge(fact_table,morphology,by="patient_id")
+dim(fact_morph)
+
+
+#fact_morph=fact_morph[order(fact_morph$fact_score,decreasing = T),]
+
+
+q30 <- quantile(fact_morph$fact_score, 1/3, na.rm = TRUE)
+q70 <- quantile(fact_morph$fact_score, 2/3, na.rm = TRUE)
+clust_fact <- cut(fact_morph$fact_score,
+                  breaks = c(-Inf, q30, q70, Inf),
+                  labels = c(1,3,2),
+                  include.lowest = TRUE)
+
+
+fact_morph$q_cluster=clust_fact
+
+fact_high_B_cells=fact_morph %>%
+  filter(q_cluster==2)
+
+fact_low_B_cells=fact_morph %>%
+  filter(q_cluster ==1)
+
+
+
+
+metadata_filtered=rbind(fact_high_B_cells,fact_low_B_cells)
+clust2=rep(2,nrow(fact_high_B_cells))
+clust1=rep(1,nrow(fact_low_B_cells))
+metadata_filtered$Cluster=c(clust2,clust1)
+
+
+new_meta=metadata_filtered
+
+
+degMat_list=list()
+
+
+
+exp_data=resMogi$data_norm$exp
+
+dim(exp_data)
+
+counter=1
+clusters_list=list()
+
+
+
+table(metadata_filtered$Cluster)
+table(metadata_filtered$cohort_id)
+exp_data_filtered=exp_data[metadata_filtered$patient_id,]
+degMat_list=list()
+
+degMat_list[[1]]=limmaDeg(exp_data_filtered,metadata_filtered$Cluster)
+
+
+
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+
+genesets <- getGmt(gmt_file)
+Filteredgeneset=resMogi$opts$termsKeep[-1]
+genesets_filtered <- genesets[names(genesets) %in% Filteredgeneset]
+
+
+res_fgseaMixedgeneSet_list=lapply(degMat_list,function(x){
+  gsea(topDeg = x,genesets = genesets_filtered,stat = "p")
+})
+
+general_enr=res_fgseaMixedgeneSet_list[[1]]
+
+
+##########Visualize enriched pathways
+
+topPathwaysCurated_list=lapply(res_fgseaMixedgeneSet_list, function(x){
+  x[order(padj)][1:20]
+})
+
+names(topPathwaysCurated_list)="_high_B_cells_vs_low"
+
+
+
+library(ggplot2)
+library(data.table)
+
+# Prepare your data
+topPathwaysCurated_list <- lapply(topPathwaysCurated_list, function(x){
+  x[, negLogPadj := -log10(padj)]
+  # Replace Up/Down with 1/2
+  x[, direction := ifelse(NES > 0, "low-B_cells", "high-B_cells")]
+  return(x)
+})
+
+
+topPathwaysCurated_list_test=lapply(names(topPathwaysCurated_list), function(name){
+  topPathways <- topPathwaysCurated_list[[name]]
+  short_namePath <- sapply(topPathways$pathway, clean_name)
+  short_namePath=as.vector(short_namePath)
+  topPathways$pathway=short_namePath
+  return(topPathways)
+})
+
+
+
+
+
+my_colors=c(
+  "low-B_cells" = "#00BFC4",   # blue
+  "high-B_cells" = "#F8766D"   # pink
+)
+
+my_colors2=c("high-score" = "#F8766D",
+                                "low-score"  = "#00BFC4")
+
+top_path_general=topPathwaysCurated_list_test[[1]]
+# Plot with dots and 1/2 for direction
+names(topPathwaysCurated_list_test)=names(topPathwaysCurated_list)
+lapply(names(topPathwaysCurated_list_test), function(name){
+  topPathways <- topPathwaysCurated_list_test[[name]]
+  
+  ggplot(topPathways, aes(x = reorder(pathway, negLogPadj), 
+                          y = negLogPadj, 
+                          color = factor(direction))) +
+    geom_point(size = 3) +
+    coord_flip() +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black") +
+    scale_color_manual(values = my_colors) +
+    labs(
+      x = "Pathway",
+      y = expression(-log[10](padj)),
+      color = "Up-regulated in",
+      title = paste0("Top Enriched Pathways: ", name)
+    ) +
+    theme_minimal() +
+    theme(
+      axis.text = element_text(size = 12),
+      axis.title = element_text(size = 14),
+      plot.title = element_text(size = 16),
+      legend.text = element_text(size = 12),
+      legend.title = element_text(size = 14)
+    )
+})
+
+```
+
+## immune infiltration regardless of histological subtype
+```{r}
+source("~/mogi-analysis/scripts/src/immune_infiltration_general.R")
+new_metadata=metadata_filtered
+new_metadata <- new_metadata %>%
+  mutate(Cluster = dplyr::recode(Cluster,
+                          "1" = "low-B_cells",
+                          "2" = "high-B_cells"))
+
+
+clust_level=unique(new_metadata$Cluster)
+immune_res=immune_infiltration_general(metaData2 = data_t$metaData2,morphology_cluster = new_metadata,name=paste0(clust_level[1],"_vs_",clust_level[2]),cluster_colors = my_colors,min_group_size=15)
+
+
+
+
+print(immune_res)
+
+```
+
+#immune iniltration score across histological subtype
+```{r}
+source("~/mogi-analysis/scripts/src/immune_infiltration_cohort.R")
+
+immune_res_cohort=immune_infiltration_cohort(metaData2 = data_t$metaData2,morphology_cluster = new_metadata,name=paste0(clust_level[1],"_vs_",clust_level[2]),cluster_colors = my_colors)
+
+
+
+
+print(immune_res_cohort$plot)
+# print(immune_res_cohort$within_stats)
+# print(immune_res_cohort$between_cohort)
+
+
+```
+
+# adj.pval for comparison each pair within and across cohorts
+```{r}
+  within_stats <- immune_res_cohort$within_stats
+  all_between <- immune_res_cohort$between_cohort
+  within_stats <- within_stats %>%
+    mutate(significant = sig != "ns")
+
+  heatmap_within <- ggplot(within_stats, aes(x = cohort_id, y = Immune_Cell, fill = significant)) +
+    geom_tile(color = "white", linewidth = 0.5) +
+    geom_text(aes(label = ifelse(sig != "ns",
+                                 formatC(padj, format = "e", digits = 1),
+                                 "ns")), size = 3) +
+    scale_fill_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey90"),
+                      labels = c("ns", "padj < 0.05"), name = "") +
+    labs(x = "", y = "", title = "Within-Subtype: Cluster Comparison") +
+    theme_classic(base_size = 13) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  
+  
+  
+  all_between <- all_between %>%
+    mutate(significant = sig != "ns")
+
+  all_between_mirror <- all_between
+  all_between_mirror$group1 <- all_between$group2
+  all_between_mirror$group2 <- all_between$group1
+
+  all_between_sym <- bind_rows(all_between, all_between_mirror)
+  all_between_sym$group1 <- factor(all_between_sym$group1)
+  all_between_sym$group2 <- factor(all_between_sym$group2)
+
+  heatmap_between <- ggplot(all_between_sym, aes(x = group1, y = group2, fill = significant)) +
+    geom_tile(color = "white", linewidth = 0.5) +
+    geom_text(aes(label = ifelse(sig != "ns",
+                                 formatC(padj, format = "e", digits = 1),
+                                 "ns")), size = 3) +
+    scale_fill_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey90"),
+                      labels = c("ns", "padj < 0.05"), name = "") +
+    facet_grid(Immune_Cell ~ Cluster) +
+    labs(x = "", y = "", title = "Between-Subtype Pairwise (per Cluster)") +
+    theme_classic(base_size = 13) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  
+  print(heatmap_within)
+  print(heatmap_between)
+  
+```
+## survival (Kaplan-Meier) low vs high score regardless of histology
+```{r}
+
+source("~/mogi-analysis/scripts/src/Kaplan_Meier_general.R")
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+#colnames(new_metadata)
+ind_clust=which(colnames(new_metadata)=="Cluster")
+res=KM_general(morphology = new_metadata,metaData2 = data_t$metaData2)
+fit=res[["fit"]]
+merged_df=res[["merged_df"]]
+
+merged_df$Cluster <- factor(
+  merged_df$Cluster,
+  levels = c("low-B_cells", "high-B_cells")
+)
+
+plots <- ggsurvplot(
+  fit,
+  data = merged_df,
+  pval = TRUE,
+  risk.table = TRUE,
+  legend.title = "Cluster",
+  palette = my_colors
+)
+plots
+ggsurvplot(res$fit,
+           data                = merged_df,
+           palette             = my_colors,
+           size                = 0.8,
+           pval                = TRUE,
+           conf.int            = FALSE,
+           risk.table          = TRUE,
+           #risk.table.height   = 0.45,
+           risk.table.y.text   = TRUE,
+           risk.table.fontsize = 4,
+           legend.title        = "Cluster",
+           xlab                = "Time (month)",
+           ylab                = "Survival Probability",
+           title               = "Survival by Cluster")
+```
+
+
+## survival (Kaplan-Meier_cohort) across histologies and clusters
+```{r}
+
+source("~/mogi-analysis/scripts/src/kaplan_meier_general_cohort.R")
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+#colnames(new_metadata)
+ind_clust=which(colnames(new_metadata)=="Cluster")
+res=KM_general_cohort(morphology = new_metadata,metaData2 = data_t$metaData2)
+fit=res[["fit"]]
+merged_df=res[["merged_df"]]
+
+# merged_df$Cluster <- factor(
+#   merged_df$Cluster,
+#   levels = c("low-B_cells", "high-B_cells")
+# )
+group_colors <- c(
+  "LUAD / high-B_cells" = "#F8766D",   # base coral (your original)
+  "LUAD / low-B_cells"  = "#00BFC4",   # base teal (your original)
+  "LUSC / high-B_cells" = "#FF4040",   # bright red-coral
+  "LUSC / low-B_cells"  = "#00E5EE",   # bright cyan
+  "SCLC / high-B_cells" = "#B22222",   # deep firebrick red
+  "SCLC / low-B_cells"  = "#007A8A"    # deep cyan-teal
+)
+
+# group_colors <- c(
+#   "LUAD / high-B_cells" = "#F8766D",   # base coral (your original)
+#   "LUAD / low-B_cells"  = "#00BFC4",   # base teal (your original)
+#   "LUSC / high-B_cells" = "#D44000",   # burnt orange-red
+#   "LUSC / low-B_cells"  = "#0090A8",   # strong teal-blue
+#   "SCLC / high-B_cells" = "#9E1B0F",   # deep brick red
+#   "SCLC / low-B_cells"  = "#00505A"    # deep dark teal
+# )
+#   
+  group_linetypes <- c(
+    "LUAD / high-B_cells" = "solid",
+    "LUAD / low-B_cells"  = "longdashed",
+    "LUSC / high-B_cells" = "solid",
+    "LUSC / low-B_cells"  = "longdashed",
+    "SCLC / high-B_cells" = "solid"
+  )
+  
+  plot=ggsurvplot(fit,
+             data          = merged_df,
+             palette       = group_colors,
+             pval          = FALSE,
+             conf.int      = FALSE,
+             risk.table    = TRUE,
+             risk.table.height = 0.35,
+             legend.title  = "Subtype / Cluster",
+             xlab          = "Time (month)",
+             ylab          = "Survival Probability",
+             title         = "Overall Survival by Subtype and Cluster",
+             ggtheme       = theme_bw() +
+               theme(panel.grid   = element_blank(),
+                     panel.border = element_blank(),
+                     axis.line    = element_line(linewidth = 0.4)))
+
+print(plot)
+#print(res$pairwise_pvals)
+```
+
+#log-rank test pairwise comparison
+```{r}
+library(dplyr)
+library(ggplot2)
+# pairwise_tidy already has group1, group2, padj, sig columns
+
+# Make symmetric (mirror)
+pairwise_tidy=res$pairwise_pvals
+pairwise_tidy <- pairwise_tidy %>%
+  mutate(significant = sig != "ns")
+pairwise_mirror        <- pairwise_tidy
+pairwise_mirror$group1 <- pairwise_tidy$group2
+pairwise_mirror$group2 <- pairwise_tidy$group1
+
+pairwise_sym <- bind_rows(pairwise_tidy, pairwise_mirror)
+
+
+pairwise_sym$group1 <- factor(pairwise_sym$group1)
+pairwise_sym$group2 <- factor(pairwise_sym$group2)
+
+ggplot(pairwise_sym, aes(x = group1, y = group2, fill = significant)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = ifelse(sig != "ns",
+                               formatC(padj, format = "e", digits = 1),
+                               "ns")),
+            size = 3) +
+  # scale_fill_manual(
+  #   values = c("***" = "#C2007A", "**" = "#E060A0", "*" = "#F0A0C8", "ns" = "grey90"),
+  #   breaks = c("***", "**", "*", "ns"),
+  #   name = ""
+  # ) +
+  scale_fill_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey90"),
+                    labels = c("ns", "padj < 0.05"), name = "") +
+  labs(x = "", y = "", title = "Pairwise Log-rank Tests") +
+  theme_classic(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+#cox reg with factore score with subtype as covar
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_factScore.R")
+res=cox_reg_factScore(metaData2 = data_t$metaData2,factor_score=submat_df,factor="B_cells",morphology = metadata_filtered,min_group_size=15)
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+tidy_check <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE)
+print(colnames(tidy_check))  # verify column names
+print(head(tidy_check))
+cox_tidy <- tidy_check %>%
+  filter(!is.na(.data$estimate)) %>%
+  dplyr::rename(HR        = estimate,
+         lower_CI  = conf.low,
+         upper_CI  = conf.high) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    ),
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+plot<-ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+geom_point(aes(color = p.value < 0.05), size = 3) +
+geom_text(aes(label = label), vjust = -0.7, size = 3) +
+scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                   labels = c("ns", "p < 0.05"), name = "") +
+theme_bw() +
+theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14)) +
+labs(title = paste0("Hazard Ratios with 95% CI"),
+     x = "Hazard Ratio (log scale)", y = "")
+plot
+```
+
+#cox reg with factorscore and immune infiltration scores
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_factScore_immune.R")
+res=cox_reg_factScore_immune(metaData2 = data_t$metaData2,factor_score=submat_df,factor="B_cells",morphology = metadata_filtered,min_group_size=15)
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+tidy_check <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE)
+print(colnames(tidy_check))  # verify column names
+print(head(tidy_check))
+cox_tidy <- tidy_check %>%
+  filter(!is.na(.data$estimate)) %>%
+  dplyr::rename(HR        = estimate,
+         lower_CI  = conf.low,
+         upper_CI  = conf.high) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    ),
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+plot<-ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+geom_point(aes(color = p.value < 0.05), size = 3) +
+geom_text(aes(label = label), vjust = -0.7, size = 3) +
+scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                   labels = c("ns", "p < 0.05"), name = "") +
+theme_bw() +
+theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14),
+      legend.text  = element_text(size = 12),
+      ) +
+labs(title = paste0("Hazard Ratios with 95% CI"),
+     x = "Hazard Ratio (log scale)", y = "")
+plot
+```
+
+
+
+#cox reg but only for low and high score patient and with histology as a covar
+
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_cluster.R")
+ind_cluster=which(colnames(metadata_filtered)=="Cluster")
+res=cox_reg_Cluster(metaData2 = data_t$metaData2,morphology = metadata_filtered,min_group_size=15)
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+tidy_check <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE)
+print(colnames(tidy_check))  # verify column names
+print(head(tidy_check))
+cox_tidy <- tidy_check %>%
+  filter(!is.na(.data$estimate)) %>%
+  dplyr::rename(HR        = estimate,
+         lower_CI  = conf.low,
+         upper_CI  = conf.high) %>%
+  mutate(
+    sig = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      TRUE            ~ "ns"
+    ),
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+
+
+plot<-ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+geom_point(aes(color = p.value < 0.05), size = 3) +
+geom_text(aes(label = label), vjust = -0.7, size = 3) +
+scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                   labels = c("ns", "p < 0.05"), name = "") +
+theme_bw() +
+theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14)) +
+labs(title = paste0("Hazard Ratios with 95% CI"),
+     x = "Hazard Ratio (log scale)", y = "")
+plot
+```
+
+
+##coxreg within low and high score clustres and comparing two clusters
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_within_cluster.R")
+res_high <- cox_reg_within_cluster(
+  morphology = metadata_filtered,
+  metaData2  = data_t$metaData2,
+  target_cluster = "high-score",
+  min_group_size = 15
+)
+
+# Run for low-score cluster only
+res_low <- cox_reg_within_cluster(
+  morphology = metadata_filtered,
+  metaData2  = data_t$metaData2,
+  target_cluster = "low-score",
+  min_group_size = 15
+)
+
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+# ── Tidy both results and combine ────────────────────────────────────────────
+tidy_cox <- function(res) {
+  broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(!is.na(estimate)) %>%
+    rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+    mutate(cluster = res$cluster, n = res$n_patients)
+}
+
+cox_combined <- bind_rows(tidy_cox(res_high), tidy_cox(res_low)) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig),
+    panel_label = paste0(cluster, " (n = ", n, ")")
+  )
+
+print(cox_combined)
+
+cox_combined$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_combined$term)
+
+
+
+```
+
+
+
+
+###forest plot
+```{r}
+ggplot(cox_combined, aes(x = HR, y = reorder(term, HR), color = cluster)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI),
+                 height = 0.2, position = position_dodge(0.6)) +
+  geom_point(size = 3, position = position_dodge(0.6)) +
+  geom_text(aes(label = label),
+            position = position_dodge(0.6),
+            vjust = -0.7, size = 3, show.legend = FALSE) +
+  scale_x_log10() +
+  scale_color_manual(values = my_colors2) +
+  
+  
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14),
+      legend.position = "top") +
+  labs(title = "Cox HRs — high-score vs low-score cluster",
+       subtitle = "Same variable shown for both clusters",
+       x = "Hazard Ratio (log scale)", y = "", color = "Cluster")
+```
+
+# KM and cox for high and low score cluster for each treatment class
+```{r}
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+patient_seg=data_t$patient_segment
+dim(patient_seg)
+
+rownames(patient_seg)=patient_seg$patient_id
+
+patient_seg_filt=patient_seg[metadata_filtered$patient_id,]
+
+patient_seg_filt$cluster=metadata_filtered$Cluster
+
+patient_seg_filt=na.omit(patient_seg_filt)
+table(patient_seg_filt$cluster)
+table(patient_seg_filt$cohort_id)
+###############New therapy table comparison for therapy_class_group per therapy class
+
+#View(patient_seg_filt)
+therapy=data_t$therapy_tab
+ind_col=which(colnames(therapy)=="end_date_indexed")
+therapy=therapy[,-c(ind_col)]
+new_therapy=merge(therapy,metadata_filtered[,c("patient_id","Cluster")],by="patient_id")
+# tab=table(new_therapy$cluster,new_therapy$agents_merge_chemotherapy_other)
+# segs=c("pembrolizumab + chemotherapy")
+# treated_patients=new_therapy %>% 
+#   filter(agents_merge_chemotherapy_other %in% segs)
+
+
+tab=table(new_therapy$Cluster,new_therapy$therapy_class_group)
+tab_filtered <- tab[, apply(tab, 2, function(col) all(col > 10))]
+tab_filtered
+#segs=c("Chemotherapy + Immunotherapy (IO) Checkpoint Inhibitor")
+kap_plot_list=list()
+cox_plot_list=list()
+for(i in 1:ncol(tab_filtered)){
+  segs=colnames(tab_filtered)[i]
+  treated_patients=new_therapy %>% 
+    filter(therapy_class_group %in% segs)
+  
+  
+  
+  
+  
+  dim(treated_patients)
+  table(treated_patients$Cluster)
+  
+  P_id_treated=treated_patients$patient_id
+  
+  # treated_patients <- treated_patients %>%
+  #   mutate(cluster = recode(cluster,
+  #                           "1" = "LUSC_in_B_cells_high",
+  #                           "2" = "other_LUSC"))
+  
+  treated_patients <- treated_patients %>%
+    mutate(cluster = dplyr::recode(Cluster,
+                            "1" = "low-B_cells",
+                            "2" = "high-B_cells"))
+  rownames(metadata_filtered)=metadata_filtered$patient_id
+  new_meta=metadata_filtered[P_id_treated,]
+  new_meta <- new_meta %>%
+    mutate(Cluster = dplyr::recode(Cluster,
+                            "1" = "low-B_cells",
+                            "2" = "high-B_cells"))
+  
+  
+  
+  res=KM_general(morphology = new_meta,metaData2 = data_t$metaData2)
+  fit=res[["fit"]]
+  merged_df=res[["merged_df"]]
+  
+  plots=ggsurvplot(res$fit,
+           data                = merged_df,
+           palette             = my_colors,
+           size                = 0.8,
+           pval                = TRUE,
+           conf.int            = FALSE,
+           risk.table          = TRUE,
+           #risk.table.height   = 0.45,
+           risk.table.y.text   = TRUE,
+           risk.table.fontsize = 4,
+           legend.title        = "Cluster",
+           xlab                = "Time (month)",
+           ylab                = "Survival Probability",
+           title=paste0(segs," treated comparison"))
+  kap_plot_list[[segs]]=plots
+  
+
+  
+  ###################### comparing treated cox model newcovar
+  
+  #########cox Regression whole treated 
+  
+  treated_patients=new_therapy %>%
+    filter(therapy_class_group %in% segs)
+  
+  
+  dim(treated_patients)
+  
+  P_id_treated=treated_patients$patient_id
+  
+  
+  rownames(metadata_filtered)=metadata_filtered$patient_id
+  
+  
+  source("~/mogi-analysis/scripts/src/cox_reg_cluster.R")
+  rownames(metadata_filtered)=metadata_filtered$patient_id
+  res=cox_reg_Cluster(metaData2 = data_t$metaData2, morphology = metadata_filtered[P_id_treated,],min_group_size=15)
+  
+  
+
+# ── Tidy the Cox results ─────────────────────────────────────────────────────
+cox_tidy <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(!is.na(estimate)) %>%
+  rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    # Strip variable prefixes for readability
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+
+#print(cox_tidy)
+#write.csv(cox_tidy, "cox_hazard_ratios.csv", row.names = FALSE)
+
+# ── Forest plot ──────────────────────────────────────────────────────────────
+plot=ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = p.value < 0.05), size = 3) +
+  geom_text(aes(label = label), vjust = -0.7, size = 3) +
+  scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+  scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                     labels = c("ns", "p < 0.05"), name = "") +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+        panel.border = element_blank(),
+        axis.line    = element_line(linewidth = 0.4)) +
+  labs(title = paste0("Hazard Ratios with 95% CI for ",segs),
+       x = "Hazard Ratio (log scale)", y = "")
+  cox_plot_list[[segs]]=plot
+}
+
+cox_plot_list
+kap_plot_list
+
+```
+
+
+
+
+
+
+
+
+
+## Survival comparion for treated patients
+## adding therapy as a new covariate to the cox
+
+```{r}
+#View(patient_seg_filt)
+therapy=data_t$therapy_tab
+ind_col=which(colnames(therapy)=="end_date_indexed")
+therapy=therapy[,-c(ind_col)]
+new_therapy=merge(therapy,metadata_filtered[,c("patient_id","Cluster")],by="patient_id")
+dim(new_therapy)
+tab=table(new_therapy$Cluster,new_therapy$therapy_class_group)
+tab_filtered <- tab[, apply(tab, 2, function(col) all(col > 10))]
+tab_filtered
+
+# new_therapy<- new_therapy%>%
+#   filter(therapy_class_group %in% colnames(tab_filtered))
+new_therapy <- new_therapy %>%
+  mutate(Cluster = dplyr::recode(Cluster,
+                          "1" = "low-B_cells",
+                          "2" = "high-B_cells"))
+rownames(metadata_filtered)= metadata_filtered$patient_id
+new_meta=metadata_filtered[new_therapy$patient_id,]
+new_meta <- new_meta %>%
+  mutate(Cluster = dplyr::recode(Cluster,
+                          "1" = "low-B_cells",
+                          "2" = "high-B_cells"))
+
+res=KM_general(morphology = new_meta,metaData2 = data_t$metaData2)
+
+
+
+fit=res[["fit"]]
+merged_df=res[["merged_df"]]
+
+plots=ggsurvplot(res$fit,
+           data                = merged_df,
+           palette             = my_colors,
+           size                = 0.8,
+           pval                = TRUE,
+           conf.int            = FALSE,
+           risk.table          = TRUE,
+           #risk.table.height   = 0.45,
+           risk.table.y.text   = TRUE,
+           risk.table.fontsize = 4,
+           legend.title        = "Cluster",
+           xlab                = "Time (month)",
+           ylab                = "Survival Probability",
+           title=paste0("treated patients comparison"))
+#plots$plot <- plots$plot + ggtitle(name)
+plots
+
+
+
+
+
+
+
+###### cox
+
+source("~/mogi-analysis/scripts/src/cox_reg_cluster_therapy.R")
+meta_therapy=merge(metadata_filtered,new_therapy[,c("patient_id","therapy_class_group")],by="patient_id")
+rownames(meta_therapy)=meta_therapy$patient_id
+res=cox_reg_cluster_therapy(metaData2 = data_t$metaData2,morphology = meta_therapy[new_meta$patient_id,],min_group_size=15)
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+
+cox_tidy <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(!is.na(estimate)) %>%
+  rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    # Strip variable prefixes for readability
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+
+
+#print(cox_tidy)
+#write.csv(cox_tidy, "cox_hazard_ratios.csv", row.names = FALSE)
+
+# ── Forest plot ──────────────────────────────────────────────────────────────
+ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = p.value < 0.05), size = 3) +
+  geom_text(aes(label = label), vjust = -0.7, size = 3) +
+  scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+  scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                     labels = c("ns", "p < 0.05"), name = "") +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14)) +
+  labs(title = paste0("Hazard Ratios with 95% CI"),
+       x = "Hazard Ratio (log scale)", y = "")
+
+```
+
+## cox with continues factor score and therapy as covars
+```{r}
+
+therapy=data_t$therapy_tab
+
+
+meta_therapy=merge(therapy[,c("patient_id","therapy_class_group")],metadata_filtered,by="patient_id")
+dim(new_therapy)
+
+
+###### cox
+
+source("~/mogi-analysis/scripts/src/cox_reg_factScore_therapy.R")
+
+res=cox_reg_factScore_therapy(metaData2 = data_t$metaData2,factor_score=submat_df,factor="B_cells",morphology = meta_therapy)
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+
+cox_tidy <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(!is.na(estimate)) %>%
+  rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    # Strip variable prefixes for readability
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+
+#print(cox_tidy)
+#write.csv(cox_tidy, "cox_hazard_ratios.csv", row.names = FALSE)
+
+# ── Forest plot ──────────────────────────────────────────────────────────────
+ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = p.value < 0.05), size = 3) +
+  geom_text(aes(label = label), vjust = -0.7, size = 3) +
+  scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+  scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                     labels = c("ns", "p < 0.05"), name = "") +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14)) +
+  labs(title = paste0("Hazard Ratios with 95% CI"),
+       x = "Hazard Ratio (log scale)", y = "")
+
+```
+
+
+## cox with continues factor score and therapy and immune as covars
+```{r}
+therapy=data_t$therapy_tab
+
+
+meta_therapy=merge(therapy[,c("patient_id","therapy_class_group")],metadata_filtered,by="patient_id")
+dim(new_therapy)
+
+
+###### cox
+
+source("~/mogi-analysis/scripts/src/cox_reg_factScore_therapy_immune.R")
+
+res=cox_reg_factScore_therapy_immune(metaData2 = data_t$metaData2,factor_score=submat_df,factor="B_cells",morphology = meta_therapy)
+
+library(survival)
+library(survminer)
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+
+cox_tidy <- broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(!is.na(estimate)) %>%
+  rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    # Strip variable prefixes for readability
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Tissue (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+
+cox_tidy$term <- gsub("Tissue \\(ref=Primary\\): Other Tissue", 
+                          "Tissue (ref=Primary): Other", cox_tidy$term)
+
+
+
+#print(cox_tidy)
+#write.csv(cox_tidy, "cox_hazard_ratios.csv", row.names = FALSE)
+
+# ── Forest plot ──────────────────────────────────────────────────────────────
+ggplot(cox_tidy, aes(x = HR, y = reorder(term, HR))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI), height = 0.2) +
+  geom_point(aes(color = p.value < 0.05), size = 3) +
+  geom_text(aes(label = label), vjust = -0.7, size = 3) +
+  scale_x_log10(expand = expansion(mult = c(0.05, 0.5))) +
+  scale_color_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey50"),
+                     labels = c("ns", "p < 0.05"), name = "") +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14),
+      legend.text  = element_text(size = 12)) +
+  labs(title = paste0("Hazard Ratios with 95% CI"),
+       x = "Hazard Ratio (log scale)", y = "")
+```
+
+
+## survival (Kaplan-Meier) across cluster-therpay
+```{r}
+
+source("~/mogi-analysis/scripts/src/kaplan_meier_general_therapy.R")
+library(survival)
+library(survminer)
+library(lubridate)
+library(dplyr)
+#colnames(new_metadata)
+meta_therapy=merge(new_metadata,new_therapy[,c("patient_id","therapy_class_group")],by="patient_id")
+
+
+res=KM_general_therapy(morphology = meta_therapy,metaData2 = data_t$metaData2,min_group_size = 15)
+
+
+strata_names <- names(res$fit$strata)
+
+group_colors <- c(
+  # high-B_cells — darker shades
+  "high-B_cells / Chemotherapy"                                           = "#C2007A",
+  "high-B_cells / Chemotherapy + Immunotherapy (IO) Checkpoint Inhibitor" = "#1E8449",
+  "high-B_cells / Immunotherapy (IO) Checkpoint Inhibitor"                = "#D35400",
+  "high-B_cells / Tyrosine Kinase Inhibitors (TKI)"                       = "#6C3483",
+  # low-B_cells — lighter shades
+  "low-B_cells / Chemotherapy"                                            = "#F5A6CD",
+  "low-B_cells / Chemotherapy + Immunotherapy (IO) Checkpoint Inhibitor"  = "#A9DFBF",
+  "low-B_cells / Immunotherapy (IO) Checkpoint Inhibitor"                 = "#F5B07A",
+  "low-B_cells / Tyrosine Kinase Inhibitors (TKI)"                        = "#C39BD3"
+)
+
+group_colors    <- unname(group_colors[strata_names])
+group_linetypes <- ifelse(grepl("^high", strata_names), "solid", "longdash")
+
+short_labs <- strata_names %>%
+  gsub("Immunotherapy \\(IO\\) Checkpoint Inhibitor", "IO", .) %>%
+  gsub("Tyrosine Kinase Inhibitors \\(TKI\\)", "TKI", .) %>%
+  gsub("Chemotherapy", "Chemo", .)
+# %>%
+#   gsub("B_cells", "BA", .)
+
+ggsurvplot(res$fit,
+           data                = res$merged_df,
+           palette             = group_colors,
+           linetype            = group_linetypes,
+           size                = 0.8,
+           pval                = FALSE,
+           conf.int            = FALSE,
+           risk.table          = TRUE,
+           risk.table.height   = 0.45,
+           risk.table.y.text   = TRUE,
+           risk.table.fontsize = 4,
+           #tables.theme        = theme_cleantable(),
+           legend.title        = "Cluster / Therapy",
+           legend.labs         = short_labs,
+           xlab                = "Time (month)",
+           ylab                = "Survival Probability",
+           title               = "Survival by Cluster × Therapy")
+           # ggtheme             = theme_bw() +
+           #                       theme(panel.grid   = element_blank(),
+           #                             panel.border = element_blank(),
+           #                             axis.line    = element_line(linewidth = 0.4)))
+```
+
+## log rank test across cluster-therpay
+```{r}
+library(dplyr)
+library(ggplot2)
+# pairwise_tidy already has group1, group2, padj, sig columns
+
+# Make symmetric (mirror)
+pairwise_tidy=res$pairwise_pvals
+
+rename_therapy <- function(x) {
+  x %>%
+    gsub("Immunotherapy \\(IO\\) Checkpoint Inhibitor", "IO", .) %>%
+    gsub("Tyrosine Kinase Inhibitors \\(TKI\\)", "TKI", .) %>%
+    gsub("Chemotherapy", "Chemo", .)
+}
+
+pairwise_tidy$group1 <- rename_therapy(pairwise_tidy$group1)
+pairwise_tidy$group2 <- rename_therapy(pairwise_tidy$group2)
+
+pairwise_tidy <- pairwise_tidy %>%
+  mutate(significant = sig != "ns")
+pairwise_mirror        <- pairwise_tidy
+pairwise_mirror$group1 <- pairwise_tidy$group2
+pairwise_mirror$group2 <- pairwise_tidy$group1
+
+pairwise_sym <- bind_rows(pairwise_tidy, pairwise_mirror)
+
+
+pairwise_sym$group1 <- factor(pairwise_sym$group1)
+pairwise_sym$group2 <- factor(pairwise_sym$group2)
+
+ggplot(pairwise_sym, aes(x = group1, y = group2, fill = significant)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  geom_text(aes(label = ifelse(sig != "ns",
+                               formatC(padj, format = "e", digits = 1),
+                               "ns")),
+            size = 3) +
+  # scale_fill_manual(
+  #   values = c("***" = "#C2007A", "**" = "#E060A0", "*" = "#F0A0C8", "ns" = "grey90"),
+  #   breaks = c("***", "**", "*", "ns"),
+  #   name = ""
+  # ) +
+  scale_fill_manual(values = c("TRUE" = "#C2007A", "FALSE" = "grey90"),
+                    labels = c("ns", "padj < 0.05"), name = "") +
+  labs(x = "", y = "", title = "Pairwise Log-rank Tests") +
+  theme_classic(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+
+#cox-reg using within each cluster and therpay as covars
+
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_within_cluster_therapy.R")
+therapy=data_t$therapy_tab
+meta_therapy=merge(metadata_filtered,therapy[,c("patient_id","therapy_class_group")],by="patient_id")
+
+res_high <- cox_reg_within_cluster_therapy(
+  morphology     = meta_therapy,
+  metaData2      = data_t$metaData2,
+  target_cluster = "high-score",
+  min_group_size = 15
+)
+
+res_low <- cox_reg_within_cluster_therapy(
+  morphology     = meta_therapy,
+  metaData2      = data_t$metaData2,
+  target_cluster = "low-score",
+  min_group_size = 15
+)
+
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+tidy_cox <- function(res) {
+  broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(!is.na(estimate)) %>%
+    rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+    mutate(cluster = res$cluster, n = res$n_patients)
+}
+
+cox_combined <- bind_rows(tidy_cox(res_high), tidy_cox(res_low)) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Sample source (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+ggplot(cox_combined, aes(x = HR, y = reorder(term, HR), color = cluster)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI),
+                 height = 0.2, position = position_dodge(0.6)) +
+  geom_point(size = 3, position = position_dodge(0.6)) +
+  geom_text(aes(label = label),
+            position = position_dodge(0.6),
+            vjust = -0.7, size = 3, show.legend = FALSE) +
+  scale_x_log10() +
+  scale_color_manual(values = my_colors2) +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14),
+      legend.position = "top") +
+  labs(title = "Cox HRs within each cluster — including therapy",
+       subtitle = "Reference: Chemotherapy, LUAD",
+       x = "Hazard Ratio (log scale)", y = "", color = "Cluster")
+
+```
+
+#adding immune-score infiltration as a covar to prev cox 
+```{r}
+source("~/mogi-analysis/scripts/src/cox_reg_within_cluster_therapy_immune.R")
+therapy=data_t$therapy_tab
+meta_therapy=merge(metadata_filtered,therapy[,c("patient_id","therapy_class_group")],by="patient_id")
+
+res_high <- cox_reg_within_cluster_therapy_immune(
+  morphology     = meta_therapy,
+  metaData2      = data_t$metaData2,
+  target_cluster = "high-score",
+  min_group_size = 15
+)
+
+res_low <- cox_reg_within_cluster_therapy_immune(
+  morphology     = meta_therapy,
+  metaData2      = data_t$metaData2,
+  target_cluster = "low-score",
+  min_group_size = 15
+)
+
+library(broom)
+library(dplyr)
+library(ggplot2)
+
+tidy_cox <- function(res) {
+  broom::tidy(res$cox_model, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(!is.na(estimate)) %>%
+    rename(HR = estimate, lower_CI = conf.low, upper_CI = conf.high) %>%
+    mutate(cluster = res$cluster, n = res$n_patients)
+}
+
+cox_combined <- bind_rows(tidy_cox(res_high), tidy_cox(res_low)) %>%
+  mutate(
+    sig = case_when(p.value < 0.001 ~ "***",
+                    p.value < 0.01  ~ "**",
+                    p.value < 0.05  ~ "*",
+                    TRUE            ~ "ns"),
+    term = gsub("^Cluster",                    "Cluster (ref=low-score): ",         term),
+    term = gsub("^cohort_id",                  "Subtype (ref=LUAD): ",          term),
+    term = gsub("^subject_sex",                "Sex (ref=Female): ",            term),
+    term = gsub("^sample_source",              "Sample source (ref=Primary): ", term),
+    term = gsub("^sample_disease_stage_group", "Stage (ref=Stage 4): ",         term),
+    term = gsub("^subject_age_at_diagnosis",   "Age",                           term),
+    term = gsub("^sample_status_metastatic",   "metastatic_status (ref=Pre_metastatic): ",           term),
+    term=  gsub("therapyImmunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: IO (ref=Chemo + IO):", term),
+    term=  gsub("therapyTyrosine Kinase Inhibitors \\(TKI\\)", "Therapy: TKI (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy \\+ Immunotherapy \\(IO\\) Checkpoint Inhibitor", "Therapy: Chemo + IO (ref=Chemo + IO)", term),
+    term=  gsub("therapyChemotherapy", "Therapy: Chemo (ref=Chemo + IO)", term),
+    label = paste0(round(HR, 2), " [", round(lower_CI, 2),
+                   "-", round(upper_CI, 2), "] ", sig)
+  )
+
+ggplot(cox_combined, aes(x = HR, y = reorder(term, HR), color = cluster)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "grey50") +
+  geom_errorbarh(aes(xmin = lower_CI, xmax = upper_CI),
+                 height = 0.2, position = position_dodge(0.6)) +
+  geom_point(size = 3, position = position_dodge(0.6)) +
+  geom_text(aes(label = label),
+            position = position_dodge(0.6),
+            vjust = -0.7, size = 3, show.legend = FALSE) +
+  scale_x_log10() +
+  scale_color_manual(values = my_colors2) +
+  theme_bw() +
+  theme(panel.grid   = element_blank(),
+      panel.border = element_blank(),
+      axis.line    = element_line(linewidth = 0.4),
+      axis.text.y  = element_text(size = 14),
+        legend.position = "top") +
+  labs(title = "Cox HRs within each cluster — including therapy",
+       subtitle = "Reference: Chemotherapy, LUAD",
+       x = "Hazard Ratio (log scale)", y = "", color = "Cluster")
+
+```
+
+
+
+##Alluvial plot
+```{r}
+
+
+
+#fact_morph_clusters=as.data.frame(fact_morph)
+
+fact_morph_clusters=merge(fact_morph,metadata_filtered[,c("patient_id","Cluster")],by="patient_id",all=TRUE)
+#ind_cluster=which(colnames(fact_morph_clusters)=="Clsuter")
+#colnames(fact_morph_clusters)[ind_clust]="Hcluster"
+
+#length(which(is.na(fact_morph_clusters$cluster)))
+# convert to character first, then assign
+#fact_morph_clusters$Hcluster <- as.character(fact_morph_clusters$Hcluster)
+fact_morph_clusters$Cluster[is.na(fact_morph_clusters$Cluster)] <- "3"
+fact_morph_clusters <- fact_morph_clusters %>%
+  mutate(Cluster = dplyr::recode(Cluster,
+                          "1" = "low",
+                          "3" = "med.",
+                          "2" = "high",))
+#table(fact_morph_clusters$Cluster)
+# optionally convert back to factor
+fact_morph_clusters$Cluster <- factor(fact_morph_clusters$Cluster,levels=c("low","med.","high"))
+table(fact_morph_clusters$Cluster)
+q10 <- quantile(fact_morph_clusters$fact_score, 0.1, na.rm = TRUE)
+q20 <- quantile(fact_morph_clusters$fact_score, 0.2, na.rm = TRUE)
+q30 <- quantile(fact_morph_clusters$fact_score, 0.3, na.rm = TRUE)
+q40 <- quantile(fact_morph_clusters$fact_score, 0.4, na.rm = TRUE)
+q50 <- quantile(fact_morph_clusters$fact_score, 0.5, na.rm = TRUE)
+q60 <- quantile(fact_morph_clusters$fact_score, 0.6, na.rm = TRUE)
+q70 <- quantile(fact_morph_clusters$fact_score, 0.7, na.rm = TRUE)
+q80 <- quantile(fact_morph_clusters$fact_score, 0.8, na.rm = TRUE)
+q90 <- quantile(fact_morph_clusters$fact_score, 0.9, na.rm = TRUE)
+
+
+
+q33 <- quantile(fact_morph_clusters$fact_score, 1/3, na.rm = TRUE)
+q67 <- quantile(fact_morph_clusters$fact_score, 2/3, na.rm = TRUE)
+
+
+clusters_Q10 <- cut(fact_morph_clusters$fact_score,
+                  breaks = c(-Inf, q10, q20,q30, q40,q50, q60,q70, q80,q90, Inf),
+                  labels = 1:10,
+                  include.lowest = TRUE)
+
+
+
+clusters_Q3 <- cut(fact_morph_clusters$fact_score,
+                  breaks = c(-Inf, q33, q67, Inf),
+                  labels = 1:3,
+                  include.lowest = TRUE)
+
+
+
+
+table(clusters_Q10)
+names(clusters_Q10)=fact_morph_clusters$patient_id
+names(clusters_Q3)=fact_morph_clusters$patient_id
+
+fact_morph_clusters$Qcluster10=factor(clusters_Q10)
+fact_morph_clusters$Qcluster3=clusters_Q3
+
+fact_morph_clusters <- fact_morph_clusters %>%
+  mutate(Qcluster3 = dplyr::recode(Qcluster3,
+                          "1" = "low",
+                          "2" = "med.",
+                          "3" = "high"))
+
+fact_morph_clusters$Qcluster3=factor(fact_morph_clusters$Qcluster3)
+#length(which(fact_morph_clusters$Qcluster10==10&fact_morph_clusters$Hcluster=="high-score"))
+#table(fact_morph_clusters$Hcluster)
+
+rownames(fact_morph_clusters)=fact_morph_clusters$patient_id
+
+####################plot for k=6
+
+#cluster_assignments <- consensus_results[[k]]$consensusClass
+
+
+metadata2=data_t$metaData2
+
+metadata2=metadata2[,c("patient_id","sample_id","sample_source","sample_disease_predicted_subtype","sample_site_level_1","sample_status_metastatic")]
+metadata2=unique(metadata2)
+meta=merge(fact_morph_clusters,metadata2,by=c("patient_id"))
+rownames(meta)=meta$patient_id
+meta=meta[order(meta$Qcluster10),]
+
+library(ggalluvial)
+library(ggplot2)
+
+library(dplyr)
+
+
+
+
+quantile_colors10 <- c(
+  colorRampPalette(c("#00BFC4", "#FFE8F4", "#F8766D"))(12)[1:9],
+  "#B22222"
+)
+names(quantile_colors10) <- as.character(1:10)
+
+###################
+
+library(ggalluvial)
+library(dplyr)
+library(ggplot2)
+
+annotation_col <- meta[, c("patient_id","Qcluster3","cohort_id","Qcluster10","sample_status_metastatic")]
+
+annotation_col[] <- lapply(annotation_col, factor)
+rownames(annotation_col)=annotation_col$patient_id
+
+annotation_col_df <- as.data.frame(annotation_col)
+
+rownames(annotation_col_df) <- annotation_col_df$patient_id
+colnames(annotation_col_df)
+
+
+#annotation_col_df$Hcluster <- as.character(annotation_col_df$Hcluster)
+
+
+alluvial_data <- annotation_col_df %>%
+  group_by(Qcluster3,cohort_id, Qcluster10) %>%
+  summarise(count = n(), .groups = "drop")
+
+
+library(ggalluvial)
+library(ggplot2)
+library(patchwork)
+
+ggplot(alluvial_data,
+       aes(axis1 = Qcluster3,
+           axis2 = cohort_id,
+           axis3 = Qcluster10,
+           
+           y = count)) +
+  geom_alluvium(aes(fill = Qcluster10)) +
+  geom_stratum(decreasing = FALSE) +
+  geom_text(stat = "stratum",
+            aes(label = after_stat(stratum))) +
+  scale_x_discrete(
+    limits = c("Q Cluster","Subtype", "Q Cluster", "Metastatic Status"),
+    expand = c(0.05, 0.05)
+  ) +
+  labs(fill = "Q Cluster") +
+  theme_minimal() +
+  ggtitle("Alluvial Plot: Subtype → Q Cluster → Metastatic Status")
+
+
+
+Q3_colors <- c(
+  "low"  = "#00BFC4",
+  "med." = "#F9D4E9",
+  "high" = "#F8766D"
+)
+
+# summarise for p1: Qcluster3 → cohort_id
+alluvial_data_p1 <- annotation_col_df %>%
+  group_by(Qcluster3, cohort_id) %>%
+  summarise(count = n(), .groups = "drop")
+
+# summarise for p2: cohort_id → Qcluster10 → Hcluster
+alluvial_data_p2 <- annotation_col_df %>%
+  group_by(cohort_id, Qcluster10) %>%
+  summarise(count = n(), .groups = "drop")
+
+
+p1 <- ggplot(alluvial_data_p1,
+             aes(axis1 = Qcluster3, axis2 = cohort_id, y = count)) +
+  geom_alluvium(aes(fill = Qcluster3), alpha = 0.7, width = 1/3) +
+  geom_stratum(width = 1/3, fill = "white", color = "grey40", linewidth = 0.3) +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3.5, fontface = "bold") +
+  scale_x_discrete(limits = c("Score", "Subtype"), expand = c(0.1, 0.1)) +
+  scale_fill_manual(values = Q3_colors) +
+  labs(fill = "Factor score", y = "Count") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        axis.text.x = element_text(face = "bold")) +
+  ggtitle("Score → Subtype")
+
+
+p2 <- ggplot(alluvial_data_p2,
+             aes(axis1 = cohort_id, axis2 = Qcluster10, y = count)) +
+  geom_alluvium(aes(fill = Qcluster10), alpha = 0.7, width = 1/3) +
+  geom_stratum(width = 1/3, fill = "white", color = "grey40", linewidth = 0.3) +
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 3.5, fontface = "bold") +
+  scale_x_discrete(limits = c("Subtype", "Q Cluster"), expand = c(0.1, 0.1)) +
+  scale_fill_manual(values = quantile_colors10) +
+  labs(fill = "Q10 Cluster", y = "Count") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        axis.text.x = element_text(face = "bold")) +
+  ggtitle("Subtype → Q Cluster ")
+
+p1
+p2
+p1 + p2 + plot_layout(widths = c(1, 2))
+```
+
+
+## Gene alteration for top weighted genes
+```{r}
+
+
+exp_B_cells=(MOFAobject@expectations$W$exp[,"B_cells_Bagaev2021_34019806"])
+names(exp_B_cells)=rownames(MOFAobject@expectations$W$exp)
+exp_B_cells=sort(exp_B_cells,decreasing = T)
+#head(exp_B_cells)
+match("CACNA1A",names(exp_B_cells))
+
+amp_B_cells=(MOFAobject@expectations$W$cnv_amp[,"B_cells_Bagaev2021_34019806"])
+names(amp_B_cells)=rownames(MOFAobject@expectations$W$cnv_amp)
+amp_B_cells=sort(abs(amp_B_cells),decreasing = T)
+#head(amp_B_cells)
+
+
+del_B_cells=(MOFAobject@expectations$W$cnv_del[,"B_cells_Bagaev2021_34019806"])
+names(del_B_cells)=rownames(MOFAobject@expectations$W$cnv_del)
+del_B_cells=sort(abs(del_B_cells),decreasing = T)
+#head(del_B_cells)
+
+lof_B_cells=(MOFAobject@expectations$W$lof[,"B_cells_Bagaev2021_34019806"])
+names(lof_B_cells)=rownames(MOFAobject@expectations$W$lof)
+lof_B_cells=sort(abs(lof_B_cells),decreasing = T)
+#head(lof_B_cells)
+
+length(intersect(names(head(amp_B_cells,10)),names(head(del_B_cells,10))))
+
+length(intersect(names(head(lof_B_cells,10)),names(head(del_B_cells,10))))
+
+
+intresting_expressed_genes=c("BCL2","EZH2","NOTCH1","NOTCH2","NOTCH3","NOTCH4","ASCL1","NEUROD1","POU2F3","YAP1")
+
+intresting_mutated_genes=c("TP53","RB1","MYC", "MYCN", "MYCL","PTEN","CREBBP", "EP300", "EZH2","NOTCH1","NOTCH2","NOTCH3","NOTCH4")
+#intresting_mutated_genes=c("UNC119","UNC13B","UNC5C")
+#intresting_mutated_genes=c(names(head(amp_B_cells,10)),names(head(del_B_cells,10)))
+intresting_mutated_genes=union(names(head(amp_B_cells,5)),names(head(del_B_cells,5)))
+intresting_mutated_genes=union(intresting_mutated_genes,names(head(lof_B_cells,5)))
+
+cnv_amp=resMogi$origin_binary$cnv_amp
+cnv_del=resMogi$origin_binary$cnv_del
+lof=resMogi$origin_binary$lof
+
+ind_genes=match(intresting_mutated_genes,colnames(cnv_amp))
+
+
+amp_filtered_gene=cnv_amp[metadata_filtered$patient_id,intresting_mutated_genes]
+del_filtered_gene=cnv_del[metadata_filtered$patient_id,intresting_mutated_genes]
+lof_filtered_gene=lof[metadata_filtered$patient_id,intresting_mutated_genes]
+meta=metadata_filtered
+meta$Cluster <- dplyr::recode(meta$Cluster,
+                                        "1" = "low-score",
+                                        "2" = "high-score")
+head(rownames(lof_filtered_gene))
+#table(meta$Cluster)
+identical(rownames(lof_filtered_gene),rownames(del_filtered_gene))
+identical(rownames(lof_filtered_gene),rownames(amp_filtered_gene))
+head(rownames(meta))
+identical(rownames(lof_filtered_gene),rownames(meta))
+colnames(lof_filtered_gene)=paste0("lof_",colnames(lof_filtered_gene))
+colnames(del_filtered_gene)=paste0("del_",colnames(del_filtered_gene))
+colnames(amp_filtered_gene)=paste0("amp_",colnames(amp_filtered_gene))
+meta=cbind(meta,lof_filtered_gene,amp_filtered_gene,del_filtered_gene)
+#colnames(meta)
+
+
+library(dplyr)
+
+mutation_cols <- grep("^(lof_|amp_|del_)", colnames(meta), value = TRUE)
+
+# prepare empty list to store results
+results_list <- list()
+
+for (gene in mutation_cols) {
+  
+  # 1️⃣ Get mutation presence (TRUE/FALSE)
+  mut <- meta[[gene]] == 1
+  
+  # 2️⃣ Create 2x2 contingency table (cluster x mutation)
+  tab <- table(meta$Cluster, mut)
+  #print(paste("Gene:", gene))
+  #print(tab)  # see the table for debugging
+  
+  # 3️⃣ Skip degenerate tables (no mutation in any cluster)
+  if (ncol(tab) < 2 || nrow(tab) < 2) {
+    results_list[[gene]] <- data.frame(
+      Gene = gene,
+      low_score_freq = NA,
+      high_score_freq = NA,
+      OddsRatio = NA,
+      P_value = NA,
+      EnrichedCluster = NA
+    )
+    next
+  }
+  
+  # 4️⃣ Fisher's exact test
+  fisher <- fisher.test(tab)
+  #print(fisher)  # see the Fisher test result
+  
+  # 5️⃣ Compute mutation frequency per cluster
+  freq <- prop.table(tab, 1)[,2]  # proportion of mutated cells in each cluster
+  #print(freq)  # see frequencies
+  
+  # 6️⃣ Determine which cluster is enriched
+  enriched <- names(which.max(freq))
+  #print(paste("Enriched cluster:", enriched))
+  
+  # 7️⃣ Save results
+  results_list[[gene]] <- data.frame(
+    Gene = gene,
+    low_score_freq = freq["low-score"],
+    high_score_freq = freq["high-score"],
+    OddsRatio = fisher$estimate,
+    P_value = fisher$p.value,
+    EnrichedCluster = enriched
+  )
+}
+
+# Combine all results into a single data frame
+results_df <- do.call(rbind, results_list)
+
+# 8️⃣ Adjust p-values for multiple testing
+results_df$Adj_P_value <- p.adjust(results_df$P_value, method = "BH")
+
+# 9️⃣ Sort by adjusted p-value for easier interpretation
+results_df <- results_df %>% arrange(Adj_P_value)
+
+
+
+```
+
+
+## plotting alteration frequency for top weighted genes high vs low score
+```{r}
+library(ggplot2)
+library(dplyr)
+
+all_results <- results_df %>%
+  mutate(
+    Type = case_when(
+      grepl("^lof_", Gene) ~ "LOF",
+      grepl("^amp_", Gene) ~ "AMP",
+      grepl("^del_", Gene) ~ "DEL"
+    ),
+    Gene_clean = sub("^(lof_|amp_|del_)", "", Gene)
+  ) %>%
+  filter(!is.na(Type))  # drop anything that doesn't match the three prefixes
+
+cluster_colors <- my_colors2
+
+# ── Prepare dumbbell data ─────────────────────────────────────────────────────
+dumbbell_df <- all_results %>%
+  dplyr::select(Gene_clean, Type, low_score_freq, high_score_freq, Adj_P_value) %>%
+  mutate(
+    Type      = factor(Type, levels = c("AMP", "DEL", "LOF")),
+    max_freq  = pmax(low_score_freq, high_score_freq, na.rm = TRUE),
+    sig_label = case_when(
+      Adj_P_value < 0.001 ~ "***",
+      Adj_P_value < 0.01  ~ "**",
+      Adj_P_value < 0.05  ~ "*",
+      TRUE                ~ "ns"
+    ),
+    sig       = Adj_P_value < 0.05
+  )
+
+ggplot(dumbbell_df, aes(y = Gene_clean)) +
+
+  # connecting line: all same grey
+  geom_segment(aes(x    = low_score_freq,
+                   xend = high_score_freq,
+                   yend = Gene_clean),
+               colour = "grey70", linewidth = 0.8) +
+
+  # H1 dot
+  geom_point(aes(x = low_score_freq), colour = "#00BFC4", size = 3.5) +
+  # H2 dot
+  geom_point(aes(x = high_score_freq), colour = "#F8766D", size = 3.5) +
+
+  # stars for significant only
+  geom_text(data = dumbbell_df %>% dplyr::filter(sig_label != "ns"),
+            aes(x = max_freq + 0.02, label = sig_label),
+            hjust = 0, size = 4, colour = "black") +
+
+  facet_wrap(~ Type, ncol = 3, scales = "free_x") +
+
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0.05, 0.12))) +
+
+  theme_bw(base_size = 11) +
+  theme(
+    strip.background   = element_rect(fill = "grey92"),
+    strip.text         = element_text(face = "bold", size = 10),
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.y = element_line(colour = "grey93"),
+    legend.position    = "bottom",
+    axis.text.y        = element_text(size = 9)
+  ) +
+  labs(title = "Mutation Frequencies: low-score vs high-score",
+       x = "Mutation Frequency", y = NULL)
+```
+
+## plotting across subtypes 
+```{r}
+
+#intresting_mutated_genes=Uninf_P53
+amp_filtered_gene=cnv_amp[metadata_filtered$patient_id,intresting_mutated_genes]
+del_filtered_gene=cnv_del[metadata_filtered$patient_id,intresting_mutated_genes]
+lof_filtered_gene=lof[metadata_filtered$patient_id,intresting_mutated_genes]
+meta=metadata_filtered
+meta$Cluster <- recode(meta$Cluster,
+                       "1" = "low-score",
+                       "2" = "high-score")
+rownames(meta)=meta$patient_id
+head(rownames(lof_filtered_gene))
+#table(meta$Cluster)
+identical(rownames(lof_filtered_gene),rownames(del_filtered_gene))
+identical(rownames(lof_filtered_gene),rownames(amp_filtered_gene))
+head(rownames(meta))
+identical(rownames(lof_filtered_gene),rownames(meta))
+colnames(lof_filtered_gene)=paste0("lof_",colnames(lof_filtered_gene))
+colnames(del_filtered_gene)=paste0("del_",colnames(del_filtered_gene))
+colnames(amp_filtered_gene)=paste0("amp_",colnames(amp_filtered_gene))
+meta=cbind(meta,lof_filtered_gene,amp_filtered_gene,del_filtered_gene)
+#colnames(meta)
+
+
+
+
+library(dplyr)
+
+mutation_cols <- grep("^(lof_|amp_|del_)", colnames(meta), value = TRUE)
+
+# prepare empty list to store results
+results_list <- list()
+
+for (gene in mutation_cols) {
+  
+  # 1️⃣ Get mutation presence (TRUE/FALSE)
+  mut <- meta[[gene]] == 1
+  
+  # 2️⃣ Create 2x2 contingency table (cluster x mutation)
+  tab <- table(meta$Cluster, mut)
+  #print(paste("Gene:", gene))
+  #print(tab)  # see the table for debugging
+  
+  # 3️⃣ Skip degenerate tables (no mutation in any cluster)
+  if (ncol(tab) < 2 || nrow(tab) < 2) {
+    results_list[[gene]] <- data.frame(
+      Gene = gene,
+      low_score_freq = NA,
+      high_score_freq = NA,
+      OddsRatio = NA,
+      P_value = NA,
+      EnrichedCluster = NA
+    )
+    next
+  }
+  
+  # 4️⃣ Fisher's exact test
+  fisher <- fisher.test(tab)
+  #print(fisher)  # see the Fisher test result
+  
+  # 5️⃣ Compute mutation frequency per cluster
+  freq <- prop.table(tab, 1)[,2]  # proportion of mutated cells in each cluster
+  #print(freq)  # see frequencies
+  
+  # 6️⃣ Determine which cluster is enriched
+  enriched <- names(which.max(freq))
+  #print(paste("Enriched cluster:", enriched))
+  
+  # 7️⃣ Save results
+  results_list[[gene]] <- data.frame(
+    Gene = gene,
+    low_score_freq = freq["low-score"],
+    high_score_freq = freq["high-score"],
+    OddsRatio = fisher$estimate,
+    P_value = fisher$p.value,
+    EnrichedCluster = enriched
+  )
+}
+
+# Combine all results into a single data frame
+results_df <- do.call(rbind, results_list)
+
+# 8️⃣ Adjust p-values for multiple testing
+results_df$Adj_P_value <- p.adjust(results_df$P_value, method = "BH")
+
+# 9️⃣ Sort by adjusted p-value for easier interpretation
+results_df <- results_df %>% arrange(Adj_P_value)
+
+library(tidyr)
+
+# Recompute per-cohort frequencies (use existing mut loop or rebuild here)
+cohort_freq_list <- list()
+
+for (gene in mutation_cols) {
+  mut <- meta[[gene]] == 1
+  
+  cohort_freq_list[[gene]] <- meta %>%
+    mutate(mut = mut) %>%
+    group_by(Cluster, cohort_id) %>%
+    summarise(freq = mean(mut, na.rm = TRUE), .groups = "drop") %>%
+    pivot_wider(names_from = Cluster, values_from = freq,
+                names_repair = "minimal") %>%
+    rename(low_score_freq  = `low-score`,
+           high_score_freq = `high-score`) %>%
+    mutate(Gene = gene)
+}
+
+cohort_df <- bind_rows(cohort_freq_list)
+
+dumbbell_cohort <- cohort_df %>%
+  left_join(results_df %>% dplyr::select(Gene, Adj_P_value), by = "Gene") %>%
+  mutate(
+    Type = case_when(
+      grepl("^lof_", Gene) ~ "LOF",
+      grepl("^amp_", Gene) ~ "AMP",
+      grepl("^del_", Gene) ~ "DEL"
+    ),
+    Gene_clean = sub("^(lof_|amp_|del_)", "", Gene),
+    max_freq   = pmax(low_score_freq, high_score_freq, na.rm = TRUE),
+    sig_label  = case_when(
+      Adj_P_value < 0.001 ~ "***",
+      Adj_P_value < 0.01  ~ "**",
+      Adj_P_value < 0.05  ~ "*",
+      TRUE                ~ "ns"
+    ),
+    sig = Adj_P_value < 0.05,
+    Type = factor(Type, levels = c("AMP", "DEL", "LOF"))
+  )
+
+ggplot(dumbbell_cohort, aes(y = Gene_clean)) +
+  geom_segment(aes(x = low_score_freq, xend = high_score_freq, yend = Gene_clean),
+               colour = "grey70", linewidth = 0.8) +
+  geom_point(aes(x = low_score_freq),  colour = "#00BFC4",       size = 3) +
+  geom_point(aes(x = high_score_freq), colour = "#F8766D",   size = 3) +
+  geom_text(data = dumbbell_cohort %>% filter(sig_label != "ns"),
+            aes(x = max_freq + 0.02, label = sig_label),
+            hjust = 0, size = 3.5, colour = "black") +
+  facet_grid(cohort_id ~ Type, scales = "free_x") +   # cohort as rows, type as cols
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0.05, 0.15))) +
+  theme_bw(base_size = 11) +
+  theme(
+    strip.background   = element_rect(fill = "grey92"),
+    strip.text         = element_text(face = "bold", size = 9),
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.y = element_line(colour = "grey93"),
+    axis.text.y        = element_text(size = 8)
+  ) +
+  labs(title = "Mutation Frequencies by Cohort: low-score vs high-score",
+       x = "Mutation Frequency", y = NULL)
+
+
+
+# lof_results <- results_df %>% filter(grepl("^lof_", Gene))
+# lof_results$Adj_P_value <- p.adjust(lof_results$P_value, method = "BH")
+# 
+# amp_results <- results_df %>% filter(grepl("^amp_", Gene))
+# amp_results$Adj_P_value <- p.adjust(amp_results$P_value, method = "BH")
+# del_results <- results_df %>% filter(grepl("^del_", Gene))
+# del_results$Adj_P_value <- p.adjust(del_results$P_value, method = "BH")
+
+
+
+
+```
+
+
+
+## barplot comparision of alteration across subtyoes and high-low clusters
+```{r}
+cohort_colors <- c(
+  "LUAD" = "#149B5F",
+  "LUSC" = "#FFDCB9",
+  "SCLC" = "#E61E50"
+)
+
+bar_df <- meta %>%
+  filter(cohort_id %in% c("LUAD", "LUSC", "SCLC")) %>%
+  dplyr::select(Cluster, cohort_id, all_of(mutation_cols)) %>%
+  pivot_longer(cols = all_of(mutation_cols), names_to = "Gene", values_to = "mut") %>%
+  group_by(Cluster, cohort_id, Gene) %>%
+  summarise(freq = mean(mut == 1, na.rm = TRUE), n = n(), .groups = "drop") %>%
+  mutate(
+    freq = ifelse(n < 10, NA, freq)   # ← mask sparse cells
+  ) %>%
+  mutate(
+    Type       = case_when(
+      grepl("^lof_", Gene) ~ "LOF",
+      grepl("^amp_", Gene) ~ "AMP",
+      grepl("^del_", Gene) ~ "DEL"
+    ),
+    Gene_clean = sub("^(lof_|amp_|del_)", "", Gene),
+    Type       = factor(Type, levels = c("AMP", "DEL", "LOF")),
+    Cluster    = factor(Cluster, levels = c("low-score", "high-score"))
+  )
+ggplot(bar_df, aes(x = Gene_clean, y = freq, fill = cohort_id)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8), width = 0.7) +
+  facet_grid(Cluster ~ Type, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = cohort_colors, name = "Subtype") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     expand = expansion(mult = c(0, 0.1))) +
+  theme_bw(base_size = 11) +
+  theme(
+    strip.background   = element_rect(fill = "grey92"),
+    strip.text         = element_text(face = "bold", size = 10),
+    axis.text.x        = element_text(angle = 45, hjust = 1, size = 9),
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position    = "top"
+  ) +
+  labs(title = "Mutation Frequencies by Subtype and Cluster",
+       x = NULL, y = "Mutation Frequency")
+```
+
+##Expression comparison of top altered genes (low-high cluster)
+```{r}
+exp_B_cells=(MOFAobject@expectations$W$exp[,"B_cells_Bagaev2021_34019806"])
+names(exp_B_cells)=rownames(MOFAobject@expectations$W$exp)
+exp_B_cells=sort(abs(exp_B_cells),decreasing = T)
+intresting_expressed_genes=exp_B_cells[1:10]
+intresting_expressed_genes=names(intresting_expressed_genes)
+
+intresting_expressed_genes=intresting_mutated_genes
+
+exp=resMogi$data_norm$exp
+exp_filt=exp[meta$patient_id,intresting_expressed_genes]
+exp_filt=data.frame(exp_filt)
+head(rownames(meta))
+identical(rownames(exp_filt),rownames(meta))
+exp_filt$Cluster=meta$Cluster
+
+
+meta2=data_t$metaData2
+meta2=meta2[,c("patient_id","sample_disease_predicted_subtype","cohort_id")]
+meta2=unique(meta2)
+
+library(dplyr)
+library(tidyr)
+
+exp_long <- exp_filt %>%
+  pivot_longer(
+    cols = -Cluster,      # keep cluster as is
+    names_to = "Gene", 
+    values_to = "Expression"
+  )
+
+results <- exp_long %>%
+  group_by(Gene) %>%
+  summarise(
+    p_value = wilcox.test(Expression ~ Cluster)$p.value
+  ) %>%
+  ungroup()
+
+# FDR correction
+results$FDR <- p.adjust(results$p_value, method = "BH")
+
+# Significant genes
+significant_genes <- results %>% filter(FDR < 0.05)
+significant_genes
+
+exp_filt$Cluster <- factor(exp_filt$Cluster)
+
+# Make sure cluster is a factor
+exp_long$Cluster <- factor(exp_long$Cluster)
+# exp_long$Cluster <- factor(exp_long$Cluster,
+#                            levels = c("low_score", "high_score"),
+#                            labels = c("low-score", "high-score"))
+
+
+
+# Initialize a result data frame
+results <- data.frame(Gene = character(),
+                      p_value = numeric(),
+                      stringsAsFactors = FALSE)
+
+# Loop over genes
+for (gene in intresting_expressed_genes) {
+  test <- wilcox.test(exp_filt[[gene]] ~ exp_filt$Cluster)
+  results <- rbind(results, data.frame(Gene = gene, p_value = test$p.value))
+}
+
+# FDR correction
+results$FDR <- p.adjust(results$p_value, method = "BH")
+
+
+
+exp_long$Cluster <- factor(exp_long$Cluster, 
+                           levels = c("low-score", "high-score"))
+
+library(ggpubr)
+
+ggplot(exp_long, aes(x = Cluster, y = Expression, fill = Cluster)) +
+  geom_violin(trim = FALSE) +       # show full distribution
+  geom_boxplot(width = 0.1, fill = "white") +
+  scale_fill_manual(values = my_colors2)+
+  facet_wrap(~Gene, scales = "free_y") +       # one panel per gene
+  stat_compare_means(method = "wilcox.test",
+                     label = "p.format") # add p-values
+theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+library(ggplot2)
+library(ggpubr)
+
+results <- results %>% rename(padj = FDR)
+p_labels <- results %>%
+  mutate(
+    label = case_when(
+      padj < 0.001 ~ "padj < 0.001",
+      padj < 0.01  ~ paste0("padj = ", signif(padj, 2)),
+      padj < 0.05  ~ paste0("padj = ", signif(padj, 2)),
+      TRUE        ~ paste0("padj = ", signif(padj, 2))
+    )
+  )
+
+
+ggplot(exp_long, aes(x = Cluster, y = Expression, fill = Cluster)) +
+  geom_violin(trim = FALSE, color = NA) +
+  geom_boxplot(width = 0.1, fill = "white", color = "black", outlier.shape = NA) +
+  geom_text(data = p_labels,
+            aes(x = 1.5, y = Inf, label = label),
+            inherit.aes = FALSE,
+            vjust = 1.5, size = 3) +
+  facet_wrap(~Gene, scales = "free_y", ncol = 5) +
+  scale_fill_manual(
+    values = c("high-score" = "#F8766D", "low-score" = "#00BFC4"),
+    labels = c("high-score" = "high-B_cells", "low-score" = "low-B_cells")
+  ) +
+  scale_x_discrete(
+    labels = c("high-score" = "high-B_cells", "low-score" = "low-B_cells")
+  ) +
+  theme_minimal(base_size = 14) +
+  labs(fill = "Cluster") +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+    strip.background = element_rect(color = "black", fill = "white", linewidth = 1),
+    strip.text = element_text(face = "bold", size = 12)
+  )
+
+
+
+
+
+
+```
+
+## top weight genes in exp views 
+```{r}
+MOGI::plot_top_loadings(resMogi,view = "exp",factor=4)
+```
+
+## filtering for LUAD and gene-set enrichment high vs low in LUAD
+```{r}
+
+
+new_meta=metadata_filtered
+new_meta_LUAD=new_meta%>%
+  filter(cohort_id=="LUAD")
+
+degMat_list=list()
+
+
+
+exp_data=resMogi$data_norm$exp
+
+dim(exp_data)
+
+counter=1
+clusters_list=list()
+
+
+
+table(new_meta_LUAD$Cluster)
+table(new_meta_LUAD$cohort_id)
+exp_data_filtered=exp_data[new_meta_LUAD$patient_id,]
+degMat_list=list()
+
+degMat_list[[1]]=limmaDeg(exp_data_filtered,new_meta_LUAD$Cluster)
+
+
+
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+genesets <- getGmt(gmt_file)
+Filteredgeneset=resMogi$opts$termsKeep[-1]
+genesets_filtered <- genesets[names(genesets) %in% Filteredgeneset]
+
+
+res_fgseaMixedgeneSet_list=lapply(degMat_list,function(x){
+  gsea(topDeg = x,genesets = genesets_filtered,stat = "p")
+})
+
+luad_enr=res_fgseaMixedgeneSet_list[[1]]
+##########Visualize enriched pathways
+
+topPathwaysCurated_list=lapply(res_fgseaMixedgeneSet_list, function(x){
+  x[order(padj)][1:20]
+})
+
+names(topPathwaysCurated_list)="LUAD_high_Bcell_vs_low"
+
+
+
+library(ggplot2)
+library(data.table)
+
+# Prepare your data
+topPathwaysCurated_list <- lapply(topPathwaysCurated_list, function(x){
+  x[, negLogPadj := -log10(padj)]
+  # Replace Up/Down with 1/2
+  x[, direction := ifelse(NES > 0, "low-B_cells", "high-B_cells")]
+  return(x)
+})
+
+
+topPathwaysCurated_list_test=lapply(names(topPathwaysCurated_list), function(name){
+  topPathways <- topPathwaysCurated_list[[name]]
+  short_namePath <- sapply(topPathways$pathway, clean_name)
+  short_namePath=as.vector(short_namePath)
+  topPathways$pathway=short_namePath
+  return(topPathways)
+})
+
+
+
+
+
+my_colors=c(
+  "low-B_cells" = "#00BFC4",   # blue
+  "high-B_cells" = "#F8766D"   # pink
+)
+
+my_colors2=c("high-score" = "#F8766D",
+                                "low-score"  = "#00BFC4")
+
+top_path_luad=topPathwaysCurated_list_test[[1]]
+
+
+
+# Plot with dots and 1/2 for direction
+names(topPathwaysCurated_list_test)=names(topPathwaysCurated_list)
+lapply(names(topPathwaysCurated_list_test), function(name){
+  topPathways <- topPathwaysCurated_list_test[[name]]
+  
+  ggplot(topPathways, aes(x = reorder(pathway, negLogPadj), 
+                          y = negLogPadj, 
+                          color = factor(direction))) +
+    geom_point(size = 3) +
+    coord_flip() +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black")+
+    scale_color_manual(values = my_colors) +
+    labs(
+      x = "Pathway",
+      y = expression(-log[10](padj)),
+      color = "Up-regulated in",
+      title = paste0("Top Enriched Pathways: ", name)
+    ) +
+    theme_minimal() +
+    theme(
+      axis.text = element_text(size = 12),
+      axis.title = element_text(size = 14),
+      plot.title = element_text(size = 16),
+      legend.text = element_text(size = 12),
+      legend.title = element_text(size = 14)
+    )
+})
+
+```
+
+
+
+## filtering for SCLC and gene-set enrichment high vs low in SCLC
+```{r}
+
+
+new_meta=metadata_filtered
+new_meta_SCLC=new_meta%>%
+  filter(cohort_id=="SCLC")
+
+degMat_list=list()
+
+
+
+exp_data=resMogi$data_norm$exp
+
+dim(exp_data)
+
+counter=1
+clusters_list=list()
+
+
+
+table(new_meta_SCLC$Cluster)
+table(new_meta_SCLC$cohort_id)
+exp_data_filtered=exp_data[new_meta_SCLC$patient_id,]
+degMat_list=list()
+
+degMat_list[[1]]=limmaDeg(exp_data_filtered,new_meta_SCLC$Cluster)
+
+
+
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+genesets <- getGmt(gmt_file)
+Filteredgeneset=resMogi$opts$termsKeep[-1]
+genesets_filtered <- genesets[names(genesets) %in% Filteredgeneset]
+
+
+res_fgseaMixedgeneSet_list=lapply(degMat_list,function(x){
+  gsea(topDeg = x,genesets = genesets_filtered,stat = "p")
+})
+
+sclc_enr=res_fgseaMixedgeneSet_list[[1]]
+##########Visualize enriched pathways
+
+topPathwaysCurated_list=lapply(res_fgseaMixedgeneSet_list, function(x){
+  x[order(padj)][1:20]
+})
+
+names(topPathwaysCurated_list)="SCLC_high_Bcell_vs_low"
+
+
+
+library(ggplot2)
+library(data.table)
+
+# Prepare your data
+topPathwaysCurated_list <- lapply(topPathwaysCurated_list, function(x){
+  x[, negLogPadj := -log10(padj)]
+  # Replace Up/Down with 1/2
+  x[, direction := ifelse(NES > 0, "low-B_cells", "high-B_cells")]
+  return(x)
+})
+
+
+topPathwaysCurated_list_test=lapply(names(topPathwaysCurated_list), function(name){
+  topPathways <- topPathwaysCurated_list[[name]]
+  short_namePath <- sapply(topPathways$pathway, clean_name)
+  short_namePath=as.vector(short_namePath)
+  topPathways$pathway=short_namePath
+  return(topPathways)
+})
+
+
+
+
+
+my_colors=c(
+  "low-B_cells" = "#00BFC4",   # blue
+  "high-B_cells" = "#F8766D"   # pink
+)
+
+my_colors2=c("high-score" = "#F8766D",
+                                "low-score"  = "#00BFC4")
+
+top_path_sclc=topPathwaysCurated_list_test[[1]]
+
+
+
+# Plot with dots and 1/2 for direction
+names(topPathwaysCurated_list_test)=names(topPathwaysCurated_list)
+lapply(names(topPathwaysCurated_list_test), function(name){
+  topPathways <- topPathwaysCurated_list_test[[name]]
+  
+  ggplot(topPathways, aes(x = reorder(pathway, negLogPadj), 
+                          y = negLogPadj, 
+                          color = factor(direction))) +
+    geom_point(size = 3) +
+    coord_flip() +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black")+
+    scale_color_manual(values = my_colors) +
+    labs(
+      x = "Pathway",
+      y = expression(-log[10](padj)),
+      color = "Up-regulated in",
+      title = paste0("Top Enriched Pathways: ", name)
+    ) +
+    theme_minimal() +
+    theme(
+      axis.text = element_text(size = 12),
+      axis.title = element_text(size = 14),
+      plot.title = element_text(size = 16),
+      legend.text = element_text(size = 12),
+      legend.title = element_text(size = 14)
+    )
+})
+
+```
+
+
+
+## filtering for LUSC and gene-set enrichment high vs low in LUSC
+```{r}
+
+
+new_meta=metadata_filtered
+new_meta_LUSC=new_meta%>%
+  filter(cohort_id=="LUSC")
+
+degMat_list=list()
+
+
+
+exp_data=resMogi$data_norm$exp
+
+dim(exp_data)
+
+counter=1
+clusters_list=list()
+
+
+
+table(new_meta_LUSC$Cluster)
+table(new_meta_LUSC$cohort_id)
+exp_data_filtered=exp_data[new_meta_LUSC$patient_id,]
+degMat_list=list()
+
+degMat_list[[1]]=limmaDeg(exp_data_filtered,new_meta_LUSC$Cluster)
+
+
+
+gmt_file <- "~/testMOGI/new_gene_setsCurated_withHallmark.gmt"
+genesets <- getGmt(gmt_file)
+Filteredgeneset=resMogi$opts$termsKeep[-1]
+genesets_filtered <- genesets[names(genesets) %in% Filteredgeneset]
+
+
+res_fgseaMixedgeneSet_list=lapply(degMat_list,function(x){
+  gsea(topDeg = x,genesets = genesets_filtered,stat = "p")
+})
+
+LUSC_enr=res_fgseaMixedgeneSet_list[[1]]
+##########Visualize enriched pathways
+
+topPathwaysCurated_list=lapply(res_fgseaMixedgeneSet_list, function(x){
+  x[order(padj)][1:20]
+})
+
+names(topPathwaysCurated_list)="LUSC_high_Bcell_vs_low"
+
+
+
+library(ggplot2)
+library(data.table)
+
+# Prepare your data
+topPathwaysCurated_list <- lapply(topPathwaysCurated_list, function(x){
+  x[, negLogPadj := -log10(padj)]
+  # Replace Up/Down with 1/2
+  x[, direction := ifelse(NES > 0, "low-B_cells", "high-B_cells")]
+  return(x)
+})
+
+
+topPathwaysCurated_list_test=lapply(names(topPathwaysCurated_list), function(name){
+  topPathways <- topPathwaysCurated_list[[name]]
+  short_namePath <- sapply(topPathways$pathway, clean_name)
+  short_namePath=as.vector(short_namePath)
+  topPathways$pathway=short_namePath
+  return(topPathways)
+})
+
+
+
+
+
+my_colors=c(
+  "low-B_cells" = "#00BFC4",   # blue
+  "high-B_cells" = "#F8766D"   # pink
+)
+
+my_colors2=c("high-score" = "#F8766D",
+                                "low-score"  = "#00BFC4")
+
+top_path_lusc=topPathwaysCurated_list_test[[1]]
+
+
+
+# Plot with dots and 1/2 for direction
+names(topPathwaysCurated_list_test)=names(topPathwaysCurated_list)
+lapply(names(topPathwaysCurated_list_test), function(name){
+  topPathways <- topPathwaysCurated_list_test[[name]]
+  
+  ggplot(topPathways, aes(x = reorder(pathway, negLogPadj), 
+                          y = negLogPadj, 
+                          color = factor(direction))) +
+    geom_point(size = 3) +
+    coord_flip() +
+    geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black")+
+    scale_color_manual(values = my_colors) +
+    labs(
+      x = "Pathway",
+      y = expression(-log[10](padj)),
+      color = "Up-regulated in",
+      title = paste0("Top Enriched Pathways: ", name)
+    ) +
+    theme_minimal() +
+    theme(
+      axis.text = element_text(size = 12),
+      axis.title = element_text(size = 14),
+      plot.title = element_text(size = 16),
+      legend.text = element_text(size = 12),
+      legend.title = element_text(size = 14)
+    )
+})
+
+```
